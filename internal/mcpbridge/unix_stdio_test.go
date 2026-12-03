@@ -298,3 +298,52 @@ func TestServeUnixSocketSafetyAndStaleRecovery(t *testing.T) {
 		t.Fatalf("recovered ServeUnix returned error: %v", err)
 	}
 }
+
+func TestServeUnixWaitsForInFlightRequestsOnShutdown(t *testing.T) {
+	dir := t.TempDir()
+	sockPath := newShortSocketPath(t)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- ServeUnix(ctx, sockPath, EndpointConfig{
+			ServerName:   "drain-test",
+			Version:      "0.1.0",
+			TrustLocal:   true,
+			DefaultSub:   "local",
+			Local:        NewLocalSession(LocalConfig{DefaultDir: dir}),
+			CatalogTools: LocalCatalogTools(),
+		})
+	}()
+	if err := waitUnixDaemonReady(ctx, sockPath); err != nil {
+		cancel()
+		t.Fatalf("daemon not ready: %v", err)
+	}
+
+	reqDone := make(chan []map[string]any, 1)
+	go func() {
+		reqDone <- runStdioSession(t, sockPath, []map[string]any{
+			{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  "tools/call",
+				"params": map[string]any{
+					"name":      "bash",
+					"arguments": map[string]any{"command": "sleep 0.25 && echo DRAIN_OK"},
+				},
+			},
+		})
+	}()
+
+	time.Sleep(80 * time.Millisecond)
+	cancel()
+
+	if err := <-doneCh; err != nil {
+		t.Fatalf("ServeUnix returned error: %v", err)
+	}
+	resps := <-reqDone
+	raw, _ := json.Marshal(resps)
+	if !strings.Contains(string(raw), "DRAIN_OK") {
+		t.Fatalf("in-flight request did not complete cleanly before ServeUnix returned: %s", string(raw))
+	}
+}

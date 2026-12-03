@@ -30,6 +30,7 @@ scrub_secret_envs:
   - "GH_TOKEN"
   - "DEEPAI_MCP_TOTP_SECRET"
 
+default_dir: ""
 default_workspace: "deepai"
 
 workspaces:

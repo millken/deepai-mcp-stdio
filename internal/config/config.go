@@ -17,6 +17,7 @@ type Config struct {
 	TrustLocal       bool                       `yaml:"trust_local"`
 	Log              LogConfig                  `yaml:"log"`
 	ScrubSecretEnvs  []string                   `yaml:"scrub_secret_envs"`
+	DefaultDir       string                     `yaml:"default_dir"`
 	DefaultWorkspace string                     `yaml:"default_workspace"`
 	Workspaces       map[string]WorkspaceConfig `yaml:"workspaces"`
 }
@@ -118,35 +119,49 @@ func (c *Config) normalizeAndValidate(requirePublicURL bool) error {
 		}
 	}
 
-	if len(c.Workspaces) == 0 {
-		return errors.New("at least one workspace must be configured")
-	}
-	for name, ws := range c.Workspaces {
-		if strings.TrimSpace(ws.Root) == "" {
-			return fmt.Errorf("workspace %q: root is required", name)
-		}
-		absRoot, err := filepath.Abs(ws.Root)
+	c.DefaultDir = ExpandHome(strings.TrimSpace(c.DefaultDir))
+	if c.DefaultDir != "" {
+		absDir, err := filepath.Abs(c.DefaultDir)
 		if err != nil {
-			return fmt.Errorf("workspace %q: abs root: %w", name, err)
+			return fmt.Errorf("default_dir: %w", err)
 		}
-		if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
-			absRoot = resolved
+		if resolved, err := filepath.EvalSymlinks(absDir); err == nil {
+			absDir = resolved
 		}
-		ws.Root = absRoot
-		if len(ws.DenyPaths) == 0 {
-			ws.DenyPaths = []string{".env", ".env.*", "*.pem", "*.key", ".git/config"}
-		}
-		c.Workspaces[name] = ws
+		c.DefaultDir = absDir
 	}
 
-	if c.DefaultWorkspace == "" {
-		for name := range c.Workspaces {
-			if c.DefaultWorkspace == "" || name < c.DefaultWorkspace {
-				c.DefaultWorkspace = name
-			}
+	if requirePublicURL {
+		if len(c.Workspaces) == 0 {
+			return errors.New("at least one workspace must be configured")
 		}
-	} else if _, ok := c.Workspaces[c.DefaultWorkspace]; !ok {
-		return fmt.Errorf("default_workspace %q not found in workspaces", c.DefaultWorkspace)
+		for name, ws := range c.Workspaces {
+			if strings.TrimSpace(ws.Root) == "" {
+				return fmt.Errorf("workspace %q: root is required", name)
+			}
+			absRoot, err := filepath.Abs(ws.Root)
+			if err != nil {
+				return fmt.Errorf("workspace %q: abs root: %w", name, err)
+			}
+			if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
+				absRoot = resolved
+			}
+			ws.Root = absRoot
+			if len(ws.DenyPaths) == 0 {
+				ws.DenyPaths = []string{".env", ".env.*", "*.pem", "*.key", ".git/config"}
+			}
+			c.Workspaces[name] = ws
+		}
+
+		if c.DefaultWorkspace == "" {
+			for name := range c.Workspaces {
+				if c.DefaultWorkspace == "" || name < c.DefaultWorkspace {
+					c.DefaultWorkspace = name
+				}
+			}
+		} else if _, ok := c.Workspaces[c.DefaultWorkspace]; !ok {
+			return fmt.Errorf("default_workspace %q not found in workspaces", c.DefaultWorkspace)
+		}
 	}
 
 	c.Log.ToolCallsFile = ExpandHome(strings.TrimSpace(c.Log.ToolCallsFile))

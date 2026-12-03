@@ -256,11 +256,11 @@ func (s *Server) lookupAccessToken(ctx context.Context, tokenHash string, nowUni
 	var p Principal
 	var scopeStr string
 	err := s.db.QueryRowContext(ctx, `
-		SELECT sub, client_id, grant_id, scope
+		SELECT sub, client_id, grant_id, scope, resource
 		FROM oauth_access_tokens
 		WHERE token_hash = ? AND revoked_at IS NULL AND expires_at >= ?`,
 		tokenHash, nowUnix,
-	).Scan(&p.Sub, &p.ClientID, &p.GrantID, &scopeStr)
+	).Scan(&p.Sub, &p.ClientID, &p.GrantID, &scopeStr, &p.Resource)
 	if err != nil {
 		return Principal{}, err
 	}

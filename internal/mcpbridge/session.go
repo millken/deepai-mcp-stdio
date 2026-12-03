@@ -3,8 +3,9 @@ package mcpbridge
 import (
 	"context"
 	"fmt"
-	"maps"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -55,7 +56,17 @@ type PoolConfig struct {
 
 func NewSessionPool(cfg PoolConfig) *SessionPool {
 	wsCopy := make(map[string]WorkspaceConfig, len(cfg.Workspaces))
-	maps.Copy(wsCopy, cfg.Workspaces)
+	for k, ws := range cfg.Workspaces {
+		if strings.TrimSpace(ws.Root) != "" {
+			if abs, err := filepath.Abs(ws.Root); err == nil {
+				if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+					abs = resolved
+				}
+				ws.Root = abs
+			}
+		}
+		wsCopy[k] = ws
+	}
 	if cfg.IdleTTL <= 0 {
 		cfg.IdleTTL = 30 * time.Minute
 	}
@@ -190,9 +201,9 @@ func (s *WorkspaceSession) Execute(ctx context.Context, toolName string, args ma
 	)
 	if toolName == "run_code" {
 		res, err = runcode.RunCodeHandler(ctx, call)
+		finalizeToolResult("run_code", &res, s.scrubber, s.maxOutBytes)
 	} else {
 		res, err = reg.Execute(ctx, call)
 	}
-	finalizeResult(&res, s.scrubber, s.maxOutBytes)
 	return res, err
 }

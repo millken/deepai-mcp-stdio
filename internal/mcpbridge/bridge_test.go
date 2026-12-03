@@ -3,6 +3,7 @@ package mcpbridge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,7 +32,7 @@ func setupTestPool(t *testing.T) (*SessionPool, string) {
 				Name:       "demo",
 				Root:       dir,
 				AllowWrite: true,
-				DenyPaths:  []string{".env", "*.pem"},
+				DenyPaths:  []string{".env", "*.pem", ".run", "secret.go"},
 			},
 		},
 		DefaultWS:   "demo",
@@ -43,7 +44,25 @@ func setupTestPool(t *testing.T) (*SessionPool, string) {
 }
 
 func TestPathEscapeAndDenyList(t *testing.T) {
-	pool, _ := setupTestPool(t)
+	pool, dir := setupTestPool(t)
+	if err := os.MkdirAll(filepath.Join(dir, ".run"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".run", "state.db"), []byte("sqlite-data"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "secret.go"), []byte("package demo\nfunc SecretKey() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pub.go"), []byte("package demo\nfunc PublicAPI() {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outsideDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outsideDir, "outside.txt"), []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Symlink(outsideDir, filepath.Join(dir, "outlink"))
+
 	sess, err := pool.Acquire("u1", "demo")
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
@@ -54,6 +73,39 @@ func TestPathEscapeAndDenyList(t *testing.T) {
 	}
 	if _, err := sess.Execute(context.Background(), "read_file", map[string]any{"path": ".env"}, true, 64000); err == nil {
 		t.Fatal("expected deny_paths error for .env")
+	}
+	if _, err := sess.Execute(context.Background(), "read_file", map[string]any{"path": ".run/state.db"}, true, 64000); err == nil {
+		t.Fatal("expected directory deny_paths error for .run/state.db")
+	}
+	for _, badPat := range []string{"~/*", " /etc/*", "../outside/*"} {
+		if _, err := sess.Execute(context.Background(), "glob", map[string]any{"pattern": badPat}, true, 64000); err == nil {
+			t.Fatalf("expected glob pattern %q to be rejected", badPat)
+		}
+	}
+
+	globRes, err := sess.Execute(context.Background(), "glob", map[string]any{"pattern": "*"}, true, 64000)
+	if err != nil {
+		t.Fatalf("glob *: %v", err)
+	}
+	if strings.Contains(globRes.Content, "outlink") || strings.Contains(globRes.Content, "secret.go") || strings.Contains(globRes.Content, ".run") {
+		t.Fatalf("glob leaked denied or outside symlink entry: %s", globRes.Content)
+	}
+
+	for _, args := range []map[string]any{
+		{"depth": "tree"},
+		{"depth": "symbols"},
+		{"include_content": true, "include_hidden": true},
+	} {
+		cmRes, err := sess.Execute(context.Background(), "code_map", args, true, 64000)
+		if err != nil {
+			t.Fatalf("code_map %+v: %v", args, err)
+		}
+		if strings.Contains(cmRes.Content, "secret.go") || strings.Contains(cmRes.Content, "SecretKey") {
+			t.Fatalf("code_map %+v leaked denied file: %s", args, cmRes.Content)
+		}
+		if !strings.Contains(cmRes.Content, "pub.go") {
+			t.Fatalf("code_map %+v missing pub.go: %s", args, cmRes.Content)
+		}
 	}
 }
 
@@ -121,6 +173,38 @@ func TestSecretScrubbing(t *testing.T) {
 	}
 	if strings.Contains(res.Content, fakeTok) || !strings.Contains(res.Content, "[REDACTED:SECRET]") {
 		t.Fatalf("secret was not scrubbed: %q", res.Content)
+	}
+
+	rcRes, err := sess.Execute(context.Background(), "run_code", map[string]any{
+		"script": `const g = await tools.grep({pattern: "token="}); return g.data.matches[0].content.split("").join(" ");`,
+	}, true, 64000)
+	if err != nil {
+		t.Fatalf("run_code grep: %v", err)
+	}
+	if strings.Contains(rcRes.Content, "g h p _") || !strings.Contains(rcRes.Content, "R E D A C T E D") {
+		t.Fatalf("run_code leaked unscrubbed grep Data: %q", rcRes.Content)
+	}
+
+	bigSub := filepath.Join(dir, "many")
+	if err := os.MkdirAll(bigSub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 120 {
+		name := fmt.Sprintf("long_file_name_for_json_cap_check_%03d.txt", i)
+		if err := os.WriteFile(filepath.Join(bigSub, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	globCapRes, err := sess.Execute(context.Background(), "glob", map[string]any{"root": "many", "pattern": "*.txt"}, true, 64000)
+	if err != nil {
+		t.Fatalf("glob cap: %v", err)
+	}
+	if len(globCapRes.Content) > 4096 {
+		t.Fatalf("glob content len = %d, want <= 4096", len(globCapRes.Content))
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(globCapRes.Content), &parsed); err != nil {
+		t.Fatalf("capped glob output is invalid JSON: %v\ncontent=%s", err, globCapRes.Content)
 	}
 }
 

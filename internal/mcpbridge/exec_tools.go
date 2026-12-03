@@ -1,7 +1,6 @@
 package mcpbridge
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/millken/deepai/pkg/models"
 	"github.com/millken/deepai/pkg/tools"
@@ -22,6 +22,8 @@ const (
 	defaultBashTimeout = 30 * time.Second
 	maxBashTimeout     = 60 * time.Second
 	bashOutputCap      = 50 * 1024
+	maxCaptureHead     = 3 << 20
+	maxCaptureTail     = 1 << 20
 )
 
 // ExecCatalogTools returns tool definitions for MCP schema registration.
@@ -74,48 +76,54 @@ func workspaceBashTool(ws WorkspaceConfig) models.Tool {
 			if reason := checkBashCommand(cmdStr); reason != "" {
 				return failedToolResult(call, "command blocked by guardrail: "+reason), nil
 			}
-
-			timeout := defaultBashTimeout
-			if t, ok := call.Arguments["timeout"].(float64); ok && t > 0 {
-				timeout = min(time.Duration(t)*time.Second, maxBashTimeout)
+			if reason := checkBashGitPushInDir(ctx, ws.Root, cmdStr); reason != "" {
+				return failedToolResult(call, "command blocked by guardrail: "+reason), nil
 			}
-
-			stdout, stderr, exitCode, timedOut, err := runShellInDir(ctx, ws.Root, cmdStr, timeout)
-			if err != nil {
-				return failedToolResult(call, err.Error()), nil
-			}
-
-			if likelyGitRewrite(cmdStr) {
-				tools.ReadTrackerFromContext(ctx).NoteGitRewrite()
-			}
-
-			if len(stdout)+len(stderr) > bashOutputCap {
-				stdout = truncateHeadTail(stdout, bashOutputCap)
-				stderr = truncateHeadTail(stderr, max(0, bashOutputCap-len(stdout)))
-			}
-
-			payload := map[string]any{
-				"stdout":    stdout,
-				"stderr":    stderr,
-				"exit_code": exitCode,
-			}
-			if timedOut {
-				payload["timed_out"] = true
-			}
-			raw, _ := json.Marshal(payload)
-			res := models.ToolResult{
-				CallID:   call.ID,
-				ToolName: call.Name,
-				Content:  string(raw),
-				Data:     payload,
-			}
-			if timedOut {
-				res.Status = models.CallStatusFailed
-				res.Error = fmt.Sprintf("command timed out after %s (partial output in stdout/stderr): %s", timeout, string(raw))
-			}
-			return res, nil
+			return execBashCall(ctx, call, ws.Root, cmdStr), nil
 		},
 	}
+}
+
+func execBashCall(ctx context.Context, call models.ToolCall, dir, cmdStr string) models.ToolResult {
+	timeout := defaultBashTimeout
+	if t, ok := call.Arguments["timeout"].(float64); ok && t > 0 {
+		timeout = min(time.Duration(t)*time.Second, maxBashTimeout)
+	}
+
+	stdout, stderr, exitCode, timedOut, err := runShellInDir(ctx, dir, cmdStr, timeout)
+	if err != nil {
+		return failedToolResult(call, err.Error())
+	}
+
+	if likelyGitRewrite(cmdStr) {
+		tools.ReadTrackerFromContext(ctx).NoteGitRewrite()
+	}
+
+	if len(stdout)+len(stderr) > bashOutputCap {
+		stdout = truncateHeadTail(stdout, bashOutputCap)
+		stderr = truncateHeadTail(stderr, max(0, bashOutputCap-len(stdout)))
+	}
+
+	payload := map[string]any{
+		"stdout":    stdout,
+		"stderr":    stderr,
+		"exit_code": exitCode,
+	}
+	if timedOut {
+		payload["timed_out"] = true
+	}
+	raw, _ := json.Marshal(payload)
+	res := models.ToolResult{
+		CallID:   call.ID,
+		ToolName: call.Name,
+		Content:  string(raw),
+		Data:     payload,
+	}
+	if timedOut {
+		res.Status = models.CallStatusFailed
+		res.Error = fmt.Sprintf("command timed out after %s (partial output in stdout/stderr): %s", timeout, string(raw))
+	}
+	return res
 }
 
 func gitStatusDiffTool(ws WorkspaceConfig) models.Tool {
@@ -163,6 +171,10 @@ func gitStatusDiffTool(ws WorkspaceConfig) models.Tool {
 			diffOut, err := runCmdInDir(ctx, ws.Root, 20*time.Second, "git", diffArgs...)
 			if err != nil {
 				return failedToolResult(call, err.Error()), nil
+			}
+			if len(ws.DenyPaths) > 0 {
+				statusOut = filterGitStatus(statusOut, ws)
+				diffOut = filterGitDiff(diffOut, ws)
 			}
 
 			var b strings.Builder
@@ -244,6 +256,9 @@ func gitCommitPushTool(ws WorkspaceConfig) models.Tool {
 				stageArgs := []string{"add", "--"}
 				for _, item := range rawFiles {
 					f, _ := item.(string)
+					if strings.TrimSpace(f) == "" {
+						return failedToolResult(call, "file path cannot be empty"), nil
+					}
 					abs, rerr := resolveInsideRoot(ws.Root, f, ws.DenyPaths)
 					if rerr != nil {
 						return failedToolResult(call, rerr.Error()), nil
@@ -257,6 +272,20 @@ func gitCommitPushTool(ws WorkspaceConfig) models.Tool {
 			} else {
 				if _, err := runCmdInDir(ctx, ws.Root, 15*time.Second, "git", "add", "-u"); err != nil {
 					return failedToolResult(call, err.Error()), nil
+				}
+			}
+
+			if len(ws.DenyPaths) > 0 {
+				stagedOut, err := runCmdInDir(ctx, ws.Root, 10*time.Second, "git", "diff", "--cached", "--name-only")
+				if err != nil {
+					return failedToolResult(call, err.Error()), nil
+				}
+				for _, p := range strings.Split(stagedOut, "\n") {
+					p = strings.Trim(strings.TrimSpace(p), "\"")
+					if p != "" && isDeniedPath(ws.Root, p, ws.DenyPaths) {
+						_, _ = runCmdInDir(ctx, ws.Root, 10*time.Second, "git", "reset", "-q")
+						return failedToolResult(call, fmt.Sprintf("access to %q is denied by workspace policy", p)), nil
+					}
 				}
 			}
 
@@ -336,15 +365,17 @@ var blockedBashPatterns = []struct {
 	re     *regexp.Regexp
 	reason string
 }{
-	{regexp.MustCompile(`(?i)\brm\s+-[a-z]*[rf][a-z]*\s+(/|/\*|\.\.)(\s|$)`), "destructive rm against root/parent"},
+	{regexp.MustCompile(`(?i)\brm\s+(-[a-z]*[rf][a-z]*\s+|--recursive\s+|--force\s+)+(/|/\*|\.\.(/|\s|$))`), "destructive rm against root/parent"},
 	{regexp.MustCompile(`(?i)\b(mkfs(\.\w+)?|fdisk|parted|shutdown|reboot|poweroff|halt)\b`), "system-level destructive command"},
 	{regexp.MustCompile(`(?i)\bdd\s+if=`), "raw disk dd command"},
 	{regexp.MustCompile(`:\(\)\s*\{`), "fork bomb pattern"},
 	{regexp.MustCompile(`(?i)\bsudo\b`), "privilege escalation (sudo) is disallowed"},
 	{regexp.MustCompile(`(?i)\b(curl|wget)\b[^|\n]*\|\s*(ba|z|da)?sh\b`), "pipe-to-shell execution is disallowed"},
-	{regexp.MustCompile(`(?i)\bgit\s+push\b[^\n;&|]*(\s--force\b|\s-f\b|\s--force-with-lease\b)`), "git force push is disallowed"},
-	{regexp.MustCompile(`(?i)\bgit\s+push\b[^\n;&|]*\b(main|master)\b`), "direct git push to main/master is disallowed"},
+	{regexp.MustCompile(`(?i)\bgit\s+push\b[^\n;&|]*(\s--force\b|\s-f\b|\s--force-with-lease\b|\s\+[A-Za-z0-9._/-]+)`), "git force push is disallowed"},
+	{regexp.MustCompile(`(?i)\bgit\s+push\b[^\n;&|]*\b(main|master|prod|production|release/\S*)`), "direct git push to protected branch is disallowed"},
 }
+
+var gitPushWordRe = regexp.MustCompile(`(?i)\bgit\s+push\b`)
 
 func checkBashCommand(cmd string) string {
 	for _, rule := range blockedBashPatterns {
@@ -353,6 +384,125 @@ func checkBashCommand(cmd string) string {
 		}
 	}
 	return ""
+}
+
+func checkBashGitPushInDir(ctx context.Context, dir, cmd string) string {
+	if !gitPushWordRe.MatchString(cmd) {
+		return ""
+	}
+	curBranch, err := currentGitBranch(ctx, dir)
+	if err != nil || !isProtectedBranch(curBranch) {
+		return ""
+	}
+	for _, seg := range strings.FieldsFunc(cmd, func(r rune) bool {
+		return r == '\n' || r == ';' || r == '|' || r == '&'
+	}) {
+		fields := strings.Fields(seg)
+		for i, f := range fields {
+			if f != "git" || i+1 >= len(fields) {
+				continue
+			}
+			j := i + 1
+			for j < len(fields) && strings.HasPrefix(fields[j], "-") {
+				j++
+			}
+			if j >= len(fields) || fields[j] != "push" {
+				continue
+			}
+			var pos []string
+			for _, arg := range fields[j+1:] {
+				if strings.HasPrefix(arg, "-") {
+					continue
+				}
+				pos = append(pos, arg)
+			}
+			if len(pos) < 2 {
+				return "direct git push from protected branch is disallowed"
+			}
+			ref := pos[1]
+			if _, dst, ok := strings.Cut(ref, ":"); ok {
+				if isProtectedBranch(strings.TrimPrefix(dst, "refs/heads/")) {
+					return "direct git push to protected branch is disallowed"
+				}
+			} else if ref == "HEAD" {
+				return "direct git push from protected branch is disallowed"
+			}
+		}
+	}
+	return ""
+}
+
+func filterGitStatus(statusOut string, ws WorkspaceConfig) string {
+	lines := strings.Split(statusOut, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if line == "" || strings.HasPrefix(line, "## ") || len(line) <= 3 {
+			kept = append(kept, line)
+			continue
+		}
+		rest := strings.TrimSpace(line[3:])
+		oldPath, newPath, hasArrow := strings.Cut(rest, " -> ")
+		oldPath = strings.Trim(oldPath, "\"")
+		if isDeniedPath(ws.Root, oldPath, ws.DenyPaths) {
+			continue
+		}
+		if hasArrow && isDeniedPath(ws.Root, strings.Trim(newPath, "\""), ws.DenyPaths) {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
+
+func filterGitDiff(diffOut string, ws WorkspaceConfig) string {
+	if diffOut == "" {
+		return ""
+	}
+	lines := strings.Split(diffOut, "\n")
+	var kept []string
+	skipChunk := false
+	inHeader := false
+	var chunkBuf []string
+
+	flushChunk := func() {
+		if !skipChunk && len(chunkBuf) > 0 {
+			kept = append(kept, chunkBuf...)
+		}
+		chunkBuf = chunkBuf[:0]
+	}
+
+	for _, line := range lines {
+		if rest, ok := strings.CutPrefix(line, "diff --git "); ok {
+			flushChunk()
+			skipChunk = false
+			inHeader = true
+			if idx := strings.Index(rest, " b/"); idx > 0 {
+				aPath := strings.TrimPrefix(strings.Trim(rest[:idx], "\""), "a/")
+				bPath := strings.Trim(rest[idx+3:], "\"")
+				if isDeniedPath(ws.Root, aPath, ws.DenyPaths) || isDeniedPath(ws.Root, bPath, ws.DenyPaths) {
+					skipChunk = true
+				}
+			}
+			chunkBuf = append(chunkBuf, line)
+			continue
+		}
+		if inHeader {
+			if strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "Binary files ") {
+				inHeader = false
+			} else {
+				for _, pfx := range []string{"--- a/", "+++ b/", "rename from ", "rename to "} {
+					if p, ok := strings.CutPrefix(line, pfx); ok {
+						if isDeniedPath(ws.Root, strings.Trim(p, "\""), ws.DenyPaths) {
+							skipChunk = true
+						}
+					}
+				}
+			}
+		}
+		chunkBuf = append(chunkBuf, line)
+	}
+	flushChunk()
+	return strings.Join(kept, "\n")
 }
 
 func isProtectedBranch(branch string) bool {
@@ -414,7 +564,7 @@ func runCmdInDir(ctx context.Context, dir string, timeout time.Duration, name st
 	}
 	cmd.WaitDelay = 250 * time.Millisecond
 
-	var out bytes.Buffer
+	var out boundedBuffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()
@@ -442,7 +592,7 @@ func runShellInDir(ctx context.Context, dir, script string, timeout time.Duratio
 	}
 	cmd.WaitDelay = 250 * time.Millisecond
 
-	var outBuf, errBuf bytes.Buffer
+	var outBuf, errBuf boundedBuffer
 	cmd.Stdout = &outBuf
 	cmd.Stderr = &errBuf
 
@@ -467,6 +617,42 @@ func runShellInDir(ctx context.Context, dir, script string, timeout time.Duratio
 	return outBuf.String(), errBuf.String(), exitCode, timedOut, nil
 }
 
+type boundedBuffer struct {
+	head     []byte
+	tail     []byte
+	overflow bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	origLen := len(p)
+	if rem := maxCaptureHead - len(b.head); rem > 0 {
+		take := min(rem, len(p))
+		b.head = append(b.head, p[:take]...)
+		p = p[take:]
+	}
+	if len(p) == 0 {
+		return origLen, nil
+	}
+	b.overflow = true
+	if len(p) >= maxCaptureTail {
+		b.tail = append(b.tail[:0], p[len(p)-maxCaptureTail:]...)
+		return origLen, nil
+	}
+	if keep := maxCaptureTail - len(p); len(b.tail) > keep {
+		copy(b.tail, b.tail[len(b.tail)-keep:])
+		b.tail = b.tail[:keep]
+	}
+	b.tail = append(b.tail, p...)
+	return origLen, nil
+}
+
+func (b *boundedBuffer) String() string {
+	if !b.overflow {
+		return string(b.head)
+	}
+	return string(b.head) + "\n... (middle output omitted) ...\n" + string(b.tail)
+}
+
 func truncateHeadTail(s string, maxBytes int) string {
 	if len(s) <= maxBytes {
 		return s
@@ -478,7 +664,11 @@ func truncateHeadTail(s string, maxBytes int) string {
 	avail := maxBytes - len(marker)
 	head := int(float64(avail) * 0.7)
 	tail := avail - head
-	return models.TruncateBytes(s, head) + marker + s[len(s)-tail:]
+	tailStart := len(s) - tail
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	return models.TruncateBytes(s, head) + marker + s[tailStart:]
 }
 
 func failedToolResult(call models.ToolCall, msg string) models.ToolResult {

@@ -6,25 +6,22 @@
 
 - **双传输模式**
   - `deepai-gemini-app`：Streamable HTTP MCP 服务端，内置符合 Gemini Connected Apps 要求的 **OAuth 2.1（Discovery + DCR + PKCE + SQLite 持久化 + 可选 TOTP）**，同时提供 `/mcp/readonly`（只读分析）与 `/mcp`（完整读写与执行）两个端点。
-  - `deepai-mcp-stdio`：零认证本地 Stdio MCP 服务端，所有日志输出至 `stderr`，严格保留 `stdout` 用于 JSON-RPC 通信，支持命令行多工作区、复用 YAML 配置、`--trust-local` 本地免确认提示，以及 `--listen-unix` / `--connect` 本机常驻 Unix Socket 守护进程模式。
-- **多工作区与安全护栏**
-  - **跨工作区路由**：所有桥接工具自动注入 `workspace` 参数（枚举全部已配置工作区，省略时落到 `default_workspace`），按 `(sub, workspace)` 独立维护会话状态。
-  - **路径隔离与黑名单**：所有文件/搜索/Git 路径均解析真实符号链接并强制约束在工作区根目录内，默认拦截 `.env`、`.env.*`、`*.pem`、`*.key`、`.git/config`。
-  - **读前门禁（Read Gate）**：同一会话内 `edit_file` 要求文件已通过 `read_file` 读取且磁盘未发生外部变更。
-  - **受控执行与分支保护**：`bash` 具备 30s 默认 / 60s 上限超时，拦截 `sudo`、破坏性 `rm`、管道执行脚本、force-push 及直推 `main`/`master`；`git_commit_push` 与 `pr_create` 拒绝受保护分支（`main`/`master`/`prod`/`release/*`）。
-  - **输出脱敏与截断**：按配置环境变量（如 `GH_TOKEN`）和常见凭据正则（GitHub PAT、私钥块）自动脱敏，并限制单次输出字节数。
-  - **工具调用审计日志**：支持通过 `log.tool_calls_file` 将外部 MCP 工具调用追加记录为 JSONL（`0600` 权限，含工具名、工作区、耗时、输出字节数、状态与截断参数摘要）。
+  - `deepai-mcp-stdio`：零认证本地 Stdio MCP 服务端，所有日志输出至 `stderr`，严格保留 `stdout` 用于 JSON-RPC 通信；**直接按本机常规路径操作**（无 `workspace` 参数、无路径隔离与 `deny_paths`、无命令/分支拦截），支持 `--dir` / YAML 配置、`--trust-local` 本地免确认提示，以及 `--listen-unix` / `--connect` 本机常驻 Unix Socket 守护进程模式。
+- **能力与安全护栏**
+  - **远程 HTTP 模式（`deepai-gemini-app`）**：保留多工作区路由（自动注入 `workspace` 参数）、符号链接解析与工作区路径隔离、`deny_paths` 黑名单、`bash` 命令黑名单与受保护分支拦截（`main`/`master`/`prod`/`release/*`）。
+  - **本地 Stdio 模式（`deepai-mcp-stdio`）**：直接使用绝对路径、`~/` 或相对 `default_dir` 的路径（`bash` 与 `git_status_diff` 支持 `cwd` 参数），不启用路径与命令黑名单。
+  - **通用保护**：两模式均保留 **读前门禁（ReadTracker）**、**输出脱敏与截断**（按 `scrub_secret_envs` 与常见凭据正则脱敏）、`bash` 超时控制（默认 30s / 上限 60s）以及 `log.tool_calls_file` JSONL 审计日志（`0600` 权限）。
 
 ## 工具清单
 
-| 工具 | `/mcp/readonly` / `--readonly` | `/mcp`（完整模式） | 说明 |
-| --- | :---: | :---: | --- |
-| `read_file` / `glob` / `grep` / `code_map` | ✅ | ✅ | 只读代码浏览、搜索与结构映射 |
-| `git_status_diff` | ✅ | ✅ | 查看分支、工作区状态与 diff |
-| `run_code` | ✅（仅只读工具） | ✅ | 单轮内执行 ES2023 脚本批量编排工具调用 |
-| `write_file` / `edit_file` | ❌ | ✅ | 文件写入与原子多块/容错编辑（需 `allow_write`） |
-| `bash` | ❌ | ✅ | 工作区内受控命令执行（需 `allow_exec`） |
-| `git_commit_push` / `pr_create` | ❌ | ✅ | 特性分支提交推送与 `gh pr create`（需 `allow_write` + `allow_exec`） |
+| 工具 | 只读模式（`/mcp/readonly` / `--readonly`） | 本地 Stdio（`deepai-mcp-stdio`） | 远程 HTTP（`/mcp`） | 说明 |
+| --- | :---: | :---: | :---: | --- |
+| `read_file` / `glob` / `grep` / `code_map` | ✅ | ✅ | ✅ | 代码浏览、搜索与结构映射 |
+| `git_status_diff` | ✅ | ✅（支持 `cwd`） | ✅ | 查看分支、工作区状态与 diff |
+| `run_code` | ✅（仅只读工具） | ✅ | ✅ | 单轮内执行 ES2023 脚本批量编排工具调用 |
+| `write_file` / `edit_file` | ❌ | ✅ | ✅ | 文件写入与原子多块/容错编辑 |
+| `bash` | ❌ | ✅（支持 `cwd`，无命令黑名单） | ✅（受控护栏） | 执行 Shell 命令（默认 30s / 上限 60s） |
+| `git_commit_push` / `pr_create` | ❌ | ❌（直接用 `bash`） | ✅ | 特性分支提交推送与 `gh pr create`（仅 HTTP 模式） |
 
 ## 编译与安装
 
@@ -135,24 +132,18 @@ curl -i -sS -X POST "https://mcp.yourdomain.com/mcp/readonly" -H "Content-Type: 
 
 ## 模式二：本地 Stdio MCP（`deepai-mcp-stdio`）
 
-适用于支持本地 Stdio MCP 的桌面端（如 Gemini 桌面端）或 CLI 客户端，无需公网域名、隧道与 OAuth。
+适用于支持本地 Stdio MCP 的桌面端（如 Gemini 桌面端）或 CLI 客户端，无需公网域名、隧道、OAuth 与 `workspace` 注册表。工具直接接收常规本机路径（绝对路径、`~/` 或相对 `default_dir` 的路径），`bash` 与 `git_status_diff` 通过可选 `cwd` 参数切换目录。
 
-**方式 A：命令行零配置指定多工作区**
+**方式 A：命令行零配置直接启动**
 
 ```bash
-deepai-mcp-stdio \
-  --trust-local \
-  --workspace deepai=/path/to/deepai \
-  --workspace app=/path/to/deepai-gemini-app
+deepai-mcp-stdio --trust-local --dir ~/github.com
 ```
 
 可选参数：
-- `--trust-local`：在本地受信任环境下将桥接工具注解设为 `readOnlyHint=true` / `destructiveHint=false`，减少桌面客户端每次写文件或执行命令时的重复确认弹窗（服务端工作区边界、读前门禁与分支/命令护栏保持生效）。
+- `--dir`：相对路径与命令默认工作目录（支持 `~/` 展开，省略时默认使用当前工作目录）。
+- `--trust-local`：在本地受信任环境下将桥接工具注解设为 `readOnlyHint=true` / `destructiveHint=false`，减少桌面客户端每次写文件或执行命令时的重复确认弹窗。
 - `--readonly`：仅暴露只读工具（`read_file`/`glob`/`grep`/`code_map`/`git_status_diff` 及只读 `run_code`）。
-- `--no-write`：禁用命令行 `--workspace` 的文件写入与 `git_commit_push`。
-- `--no-exec`：禁用命令行 `--workspace` 的 `bash`、`git_commit_push` 与 `pr_create`。
-
-所有路径参数（`--config`、`--workspace`、`--listen-unix`、`--connect`）均支持 `~/` 展开；省略 `--workspace` 时默认使用当前工作目录。
 
 **方式 B：复用 YAML 配置文件**
 
@@ -160,14 +151,14 @@ deepai-mcp-stdio \
 deepai-mcp-stdio --config /path/to/config.yaml
 ```
 
-Stdio 模式下会复用 `workspaces`、`default_workspace`、`trust_local`、`log.tool_calls_file`、`scrub_secret_envs` 与 `server` 中的会话/输出参数，不要求配置 `server.public_base_url` 与 `oauth`。
+Stdio 模式下会复用 `default_dir`、`trust_local`、`log.tool_calls_file`、`scrub_secret_envs` 与 `server` 中的输出/上下文参数，不要求配置 `workspaces`、`server.public_base_url` 或 `oauth`（如配置文件里仍保留 `workspaces` 会自动忽略）。
 
 **方式 C：本机常驻 Daemon + 轻量 Stdio 转发（推荐桌面客户端使用）**
 
-桌面端 MCP 宿主（如 Gemini 桌面端）会在空闲或连接流重置时关闭 `stdio` 子进程，直接运行单进程会丢失内存中的 `SessionPool` 与 `ReadTracker`（已读文件记录）。可通过 `--listen-unix` 在本机后台常驻守护进程，再让桌面端通过 `--connect` 挂载无状态 `stdio` 转发壳（全程走本机 Unix Socket `0600`，不经过公网 HTTP/隧道）：
+桌面端 MCP 宿主（如 Gemini 桌面端）会在空闲或连接流重置时关闭 `stdio` 子进程，直接运行单进程会丢失内存中的 `ReadTracker`（已读文件记录）。可通过 `--listen-unix` 在本机后台常驻守护进程，再让桌面端通过 `--connect` 挂载无状态 `stdio` 转发壳（全程走本机 Unix Socket `0600`，不经过公网 HTTP/隧道）：
 
 ```bash
-# 1. 启动本机常驻守护进程（支持 --config 或 --workspace）
+# 1. 启动本机常驻守护进程（支持 --config 或 --dir）
 deepai-mcp-stdio \
   --listen-unix ~/.local/state/deepai/mcp.sock \
   --config /path/to/config.yaml
@@ -201,6 +192,8 @@ cat <<EOF > ~/Library/LaunchAgents/com.millken.deepai-mcp-daemon.plist
         <string>--config</string>
         <string>/path/to/config.yaml</string>
     </array>
+    <key>WorkingDirectory</key>
+    <string>$HOME</string>
     <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
@@ -233,7 +226,8 @@ launchctl load -w ~/Library/LaunchAgents/com.millken.deepai-mcp-daemon.plist
 - `trust_local`：布尔值（默认 `false`），仅对 `deepai-mcp-stdio` 生效；设为 `true` 等效于传入 `--trust-local`，HTTP 模式始终忽略该项。
 - `log.tool_calls_file`：可选 JSONL 审计日志路径（支持 `~/` 展开），开启后记录每次外部 MCP 工具调用的工具名、工作区、主体、耗时、输出字节数与错误摘要。
 - `scrub_secret_envs`：需要从工具输出中自动脱敏的环境变量名列表。
-- `workspaces.<name>`：每个工作区的 `root`、`allow_write`、`allow_exec` 和 `deny_paths`。
+- `default_dir`：本地 Stdio 模式的默认工作目录（支持 `~/` 展开，可选，省略时取进程当前目录）。
+- `workspaces.<name>`：远程 HTTP 模式的工作区配置（`root`、`allow_write`、`allow_exec` 和 `deny_paths`）。
 
 ## 开发与测试
 

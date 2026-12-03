@@ -194,16 +194,25 @@ func runServe(args []string) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	shutErrCh := make(chan error, 1)
+	stopDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		select {
+		case <-ctx.Done():
+			shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			shutErrCh <- srv.Shutdown(shutCtx)
+		case <-stopDone:
+			shutErrCh <- nil
+		}
 	}()
 
 	slog.Info("deepai-gemini-app listening", "addr", cfg.Server.Listen, "public_base_url", cfg.Server.PublicBaseURL)
-	if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = srv.ListenAndServe()
+	close(stopDone)
+	shutErr := <-shutErrCh
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	return nil
+	return shutErr
 }

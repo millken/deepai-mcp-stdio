@@ -83,25 +83,27 @@ func ServeUnix(ctx context.Context, sockPath string, cfg EndpointConfig) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	shutErrCh := make(chan error, 1)
 	stopDone := make(chan struct{})
 	go func() {
 		select {
 		case <-ctx.Done():
 			shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 			defer cancel()
-			_ = srv.Shutdown(shutCtx)
+			shutErrCh <- srv.Shutdown(shutCtx)
 		case <-stopDone:
+			shutErrCh <- nil
 		}
 	}()
-	defer close(stopDone)
 
 	slog.Info("local MCP unix daemon listening", "socket", sockPath, "readonly", cfg.ReadOnly, "trust_local", cfg.TrustLocal)
 	err = srv.Serve(ln)
-	_ = os.Remove(sockPath)
+	close(stopDone)
+	shutErr := <-shutErrCh
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
-	return nil
+	return shutErr
 }
 
 // ConnectUnixStdio bridges newline-delimited MCP JSON-RPC frames between in/out

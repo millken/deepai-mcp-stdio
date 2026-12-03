@@ -23,6 +23,7 @@ func newTestServer(t *testing.T) (*Server, *http.ServeMux) {
 	if err != nil {
 		t.Fatalf("open sqlite: %v", err)
 	}
+	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
 
 	srv, err := NewServer(db, Config{
@@ -78,6 +79,21 @@ func TestDiscoveryAndDCRAllowlist(t *testing.T) {
 	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/.well-known/oauth-protected-resource", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("protected resource status = %d, want 200", rec.Code)
+	}
+
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/.well-known/oauth-protected-resource/mcp/readonly", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("readonly protected resource status = %d, want 200", rec.Code)
+	}
+	var roMeta struct {
+		ScopesSupported []string `json:"scopes_supported"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &roMeta); err != nil {
+		t.Fatalf("decode readonly meta: %v", err)
+	}
+	if len(roMeta.ScopesSupported) != 1 || roMeta.ScopesSupported[0] != "mcp:read" {
+		t.Fatalf("readonly scopes_supported = %v, want [mcp:read]", roMeta.ScopesSupported)
 	}
 
 	badBody := `{"client_name":"other","redirect_uris":["https://other.example/cb"]}`
@@ -246,5 +262,120 @@ func TestFullOAuthPKCEPersistentRefreshAndRevoke(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("revoked token status = %d, want 401", rec.Code)
+	}
+}
+
+func TestReadonlyResourceBindingAndInvalidScopeRejection(t *testing.T) {
+	_, mux := newTestServer(t)
+	redirectURI := "https://oauth-redirect.googleusercontent.com/r/ro-test"
+
+	regBody := `{"client_name":"GeminiRO","redirect_uris":["` + redirectURI + `"],"token_endpoint_auth_method":"none"}`
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("POST", "/oauth/register", strings.NewReader(regBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("DCR status = %d", rec.Code)
+	}
+	var regResp struct {
+		ClientID string `json:"client_id"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &regResp)
+
+	verifier := "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+	badQ := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {regResp.ClientID},
+		"redirect_uri":          {redirectURI},
+		"scope":                 {"unknown:scope"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/oauth/authorize?"+badQ.Encode(), nil))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown scope status = %d, want 400", rec.Code)
+	}
+
+	roQ := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {regResp.ClientID},
+		"redirect_uri":          {redirectURI},
+		"resource":              {"https://mcp.example.com/mcp/readonly"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+	}
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest("GET", "/oauth/authorize?"+roQ.Encode(), nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("readonly authorize GET status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var csrf *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == csrfCookieName {
+			csrf = c
+		}
+	}
+
+	form := url.Values{
+		"response_type":         {"code"},
+		"client_id":             {regResp.ClientID},
+		"redirect_uri":          {redirectURI},
+		"resource":              {"https://mcp.example.com/mcp/readonly"},
+		"code_challenge":        {challenge},
+		"code_challenge_method": {"S256"},
+		"csrf_nonce":            {csrf.Value},
+		"username":              {"admin"},
+		"password":              {"test-pass"},
+		"decision":              {"allow"},
+	}
+	req := httptest.NewRequest("POST", "/oauth/authorize", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.AddCookie(csrf)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("authorize POST status = %d", rec.Code)
+	}
+	loc, _ := url.Parse(rec.Header().Get("Location"))
+
+	tokForm := url.Values{
+		"grant_type":    {"authorization_code"},
+		"client_id":     {regResp.ClientID},
+		"redirect_uri":  {redirectURI},
+		"code":          {loc.Query().Get("code")},
+		"code_verifier": {verifier},
+	}
+	req = httptest.NewRequest("POST", "/oauth/token", strings.NewReader(tokForm.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("token status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var tokResp struct {
+		AccessToken string `json:"access_token"`
+		Scope       string `json:"scope"`
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &tokResp)
+	if tokResp.Scope != "mcp:read" {
+		t.Fatalf("scope = %q, want mcp:read", tokResp.Scope)
+	}
+
+	req = httptest.NewRequest("GET", "/mcp/readonly", nil)
+	req.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("readonly endpoint status = %d, want 200", rec.Code)
+	}
+
+	req = httptest.NewRequest("GET", "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer "+tokResp.AccessToken)
+	rec = httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("write endpoint with /mcp/readonly-bound token status = %d, want 401", rec.Code)
 	}
 }

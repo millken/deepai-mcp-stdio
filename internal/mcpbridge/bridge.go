@@ -30,6 +30,7 @@ type EndpointConfig struct {
 	ContextWindow int
 	DefaultSub    string // Set for local stdio mode; leave empty for HTTP so OAuth fails closed.
 	Pool          *SessionPool
+	Local         *LocalSession
 	CatalogTools  []models.Tool
 	ToolLogger    *slog.Logger
 }
@@ -62,20 +63,35 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 	if cfg.ContextWindow <= 0 {
 		cfg.ContextWindow = 128000
 	}
-	if len(cfg.CatalogTools) == 0 {
-		cfg.CatalogTools = DefaultCatalogTools()
-	}
-
-	wsNames := cfg.Pool.WorkspaceNames()
-	wsList := strings.Join(wsNames, ", ")
-
-	instructions := "Preferred coding, shell, and Git/PR toolset for workspaces [" + wsList + "] (default: " + cfg.Pool.defaultWS + "). " +
-		"Always use this server's tools instead of generic local tools when working in these repositories; " +
-		"they enforce workspace boundaries, ReadTracker edit safety, secret scrubbing, and protected-branch rules. " +
-		"Prefer run_code to batch multiple grep/read_file calls in a single turn."
-	if cfg.ReadOnly {
-		instructions = "Preferred read-only code analysis and diagnostics toolset for workspaces [" + wsList + "] (default: " + cfg.Pool.defaultWS + "). " +
-			"All tools (including run_code and git_status_diff) are strictly read-only."
+	var (
+		wsNames      []string
+		instructions string
+	)
+	if cfg.Local != nil {
+		if len(cfg.CatalogTools) == 0 {
+			cfg.CatalogTools = LocalCatalogTools()
+		}
+		instructions = "Preferred local coding, shell, and Git toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
+			"Pass regular absolute paths (or ~/ / relative paths to default_dir) directly; no workspace parameter is needed. " +
+			"Maintains ReadTracker edit safety and secret scrubbing. Prefer run_code to batch multiple grep/read_file calls in a single turn."
+		if cfg.ReadOnly {
+			instructions = "Preferred read-only local code analysis toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
+				"Pass regular paths directly; all tools (including run_code and git_status_diff) are strictly read-only."
+		}
+	} else {
+		if len(cfg.CatalogTools) == 0 {
+			cfg.CatalogTools = DefaultCatalogTools()
+		}
+		wsNames = cfg.Pool.WorkspaceNames()
+		wsList := strings.Join(wsNames, ", ")
+		instructions = "Preferred coding, shell, and Git/PR toolset for workspaces [" + wsList + "] (default: " + cfg.Pool.defaultWS + "). " +
+			"Always use this server's tools instead of generic local tools when working in these repositories; " +
+			"they enforce workspace boundaries, ReadTracker edit safety, secret scrubbing, and protected-branch rules. " +
+			"Prefer run_code to batch multiple grep/read_file calls in a single turn."
+		if cfg.ReadOnly {
+			instructions = "Preferred read-only code analysis and diagnostics toolset for workspaces [" + wsList + "] (default: " + cfg.Pool.defaultWS + "). " +
+				"All tools (including run_code and git_status_diff) are strictly read-only."
+		}
 	}
 
 	s := server.NewMCPServer(
@@ -95,7 +111,7 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 	rcTool := runcode.RunCodeTool()
 	if cfg.ReadOnly {
 		rcTool.ParallelSafe = true
-		rcTool.Description += " (Read-only mode: only read_file, glob, grep, code_map are available inside tools.*.)"
+		rcTool.Description += " (Read-only mode: only read_file, glob, grep, code_map, git_status_diff are available inside tools.*.)"
 	}
 	registerBridgedTool(s, rcTool, wsNames, cfg)
 	return s
@@ -116,7 +132,12 @@ func ServeStdio(ctx context.Context, cfg EndpointConfig) error {
 }
 
 func registerBridgedTool(s *server.MCPServer, t models.Tool, wsNames []string, cfg EndpointConfig) {
-	rawSchema := injectWorkspaceSchema(t.InputSchema, wsNames, cfg.Pool.defaultWS)
+	var rawSchema json.RawMessage
+	if cfg.Local != nil {
+		rawSchema = marshalSchema(t.InputSchema)
+	} else {
+		rawSchema = injectWorkspaceSchema(t.InputSchema, wsNames, cfg.Pool.defaultWS)
+	}
 
 	mcpTool := mcp.NewToolWithRawSchema(t.Name, t.Description, rawSchema)
 	readOnly := cfg.ReadOnly || t.ParallelSafe
@@ -133,11 +154,14 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, wsNames []string, c
 	s.AddTool(mcpTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		start := time.Now()
 		args := req.GetArguments()
-		wsName, _ := args["workspace"].(string)
 		sub := ""
-		effWS := wsName
-		if effWS == "" {
-			effWS = cfg.Pool.defaultWS
+		effWS := ""
+		if cfg.Local == nil {
+			wsName, _ := args["workspace"].(string)
+			effWS = wsName
+			if effWS == "" {
+				effWS = cfg.Pool.defaultWS
+			}
 		}
 
 		var outBytes int
@@ -155,14 +179,23 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, wsNames []string, c
 			return mcp.NewToolResultError(errMsg), nil
 		}
 
-		sess, err := cfg.Pool.Acquire(sub, wsName)
-		if err != nil {
-			errMsg = err.Error()
-			return mcp.NewToolResultError(errMsg), nil
+		var (
+			res     models.ToolResult
+			execErr error
+		)
+		if cfg.Local != nil {
+			res, execErr = cfg.Local.Execute(ctx, toolName, args, cfg.ReadOnly, cfg.ContextWindow)
+		} else {
+			wsName, _ := args["workspace"].(string)
+			sess, err := cfg.Pool.Acquire(sub, wsName)
+			if err != nil {
+				errMsg = err.Error()
+				return mcp.NewToolResultError(errMsg), nil
+			}
+			effWS = sess.Workspace.Name
+			res, execErr = sess.Execute(ctx, toolName, args, cfg.ReadOnly, cfg.ContextWindow)
 		}
-		effWS = sess.Workspace.Name
 
-		res, execErr := sess.Execute(ctx, toolName, args, cfg.ReadOnly, cfg.ContextWindow)
 		outBytes = len(res.Content)
 		if execErr != nil {
 			errMsg = res.Error
@@ -222,6 +255,15 @@ func summarizeArgs(args map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+func marshalSchema(base map[string]any) json.RawMessage {
+	schema := maps.Clone(base)
+	if schema == nil {
+		schema = map[string]any{"type": "object"}
+	}
+	raw, _ := json.Marshal(schema)
+	return raw
 }
 
 func injectWorkspaceSchema(base map[string]any, wsNames []string, defaultWS string) json.RawMessage {

@@ -82,23 +82,178 @@ func wrapToolForWorkspace(base models.Tool, ws WorkspaceConfig, scrubber *Scrubb
 		call.Arguments = args
 		res, err := origHandler(ctx, call)
 
-		if err == nil && len(ws.DenyPaths) > 0 {
+		if err == nil {
 			filterDeniedResult(call.Name, &res, ws)
 		}
-		finalizeResult(&res, scrubber, maxOutBytes)
+		finalizeToolResult(call.Name, &res, scrubber, maxOutBytes)
 		return res, err
 	}
 	return wrapped
 }
 
-func finalizeResult(res *models.ToolResult, scrubber *Scrubber, maxOutBytes int) {
+type globCappedPayload struct {
+	Matches   []string `json:"matches"`
+	Total     int      `json:"total"`
+	Truncated bool     `json:"truncated"`
+	Note      string   `json:"note"`
+}
+
+func finalizeToolResult(toolName string, res *models.ToolResult, scrubber *Scrubber, maxOutBytes int) {
+	if scrubber != nil {
+		res.Error = scrubber.Scrub(res.Error)
+		if len(res.Data) > 0 {
+			res.Data = scrubDataMap(scrubber, res.Data)
+		}
+	}
+
+	switch toolName {
+	case "bash":
+		if len(res.Data) > 0 {
+			fitBashResult(res, maxOutBytes)
+			return
+		}
+	case "glob":
+		if res.Content != "" {
+			res.Content = fitGlobContent(res.Content, scrubber, maxOutBytes)
+			return
+		}
+	}
+
+	if scrubber != nil {
+		res.Content = scrubber.Scrub(res.Content)
+	}
 	if maxOutBytes > 0 && len(res.Content) > maxOutBytes {
 		res.Content = models.TruncateBytes(res.Content, maxOutBytes) + "\n... (output truncated)"
 	}
-	if scrubber != nil {
-		res.Content = scrubber.Scrub(res.Content)
-		res.Error = scrubber.Scrub(res.Error)
+}
+
+func scrubDataMap(s *Scrubber, data map[string]any) map[string]any {
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return data
 	}
+	var normalized map[string]any
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return data
+	}
+	for k, v := range normalized {
+		normalized[k] = scrubJSONValue(s, v)
+	}
+	return normalized
+}
+
+func scrubJSONValue(s *Scrubber, v any) any {
+	switch val := v.(type) {
+	case string:
+		return s.Scrub(val)
+	case []any:
+		for i, elem := range val {
+			val[i] = scrubJSONValue(s, elem)
+		}
+		return val
+	case map[string]any:
+		for k, elem := range val {
+			val[k] = scrubJSONValue(s, elem)
+		}
+		return val
+	default:
+		return v
+	}
+}
+
+func fitBashResult(res *models.ToolResult, maxOutBytes int) {
+	stdout, _ := res.Data["stdout"].(string)
+	stderr, _ := res.Data["stderr"].(string)
+
+	budget := bashOutputCap
+	if maxOutBytes > 0 && maxOutBytes < budget {
+		budget = maxOutBytes
+	}
+
+	for range 4 {
+		so, se := stdout, stderr
+		if len(so)+len(se) > budget {
+			so = truncateHeadTail(so, budget)
+			se = truncateHeadTail(se, max(0, budget-len(so)))
+		}
+		res.Data["stdout"] = so
+		res.Data["stderr"] = se
+		raw, err := json.Marshal(res.Data)
+		if err != nil {
+			break
+		}
+		res.Content = string(raw)
+		if maxOutBytes <= 0 || len(raw) <= maxOutBytes || budget == 0 {
+			break
+		}
+		excess := len(raw) - maxOutBytes
+		budget = max(0, min(len(so)+len(se), budget)-excess-64)
+	}
+
+	const timeoutMarker = " (partial output in stdout/stderr): "
+	if idx := strings.Index(res.Error, timeoutMarker); idx > 0 {
+		res.Error = res.Error[:idx+len(timeoutMarker)] + res.Content
+	}
+}
+
+func fitGlobContent(content string, scrubber *Scrubber, maxOutBytes int) string {
+	var list []string
+	if err := json.Unmarshal([]byte(content), &list); err == nil {
+		if scrubber != nil {
+			for i, p := range list {
+				list[i] = scrubber.Scrub(p)
+			}
+		}
+		if raw, err := json.Marshal(list); err == nil && (maxOutBytes <= 0 || len(raw) <= maxOutBytes) {
+			return string(raw)
+		}
+		return marshalCappedGlob(globCappedPayload{
+			Matches:   list,
+			Total:     len(list),
+			Truncated: true,
+			Note:      "results capped to fit max_output_bytes",
+		}, maxOutBytes)
+	}
+
+	var capped globCappedPayload
+	if err := json.Unmarshal([]byte(content), &capped); err == nil && capped.Matches != nil {
+		if scrubber != nil {
+			for i, p := range capped.Matches {
+				capped.Matches[i] = scrubber.Scrub(p)
+			}
+			capped.Note = scrubber.Scrub(capped.Note)
+		}
+		return marshalCappedGlob(capped, maxOutBytes)
+	}
+
+	if scrubber != nil {
+		content = scrubber.Scrub(content)
+	}
+	if maxOutBytes > 0 && len(content) > maxOutBytes {
+		return models.TruncateBytes(content, maxOutBytes) + "\n... (output truncated)"
+	}
+	return content
+}
+
+func marshalCappedGlob(capped globCappedPayload, maxOutBytes int) string {
+	raw, err := json.Marshal(capped)
+	if err != nil {
+		return "[]"
+	}
+	for maxOutBytes > 0 && len(raw) > maxOutBytes && len(capped.Matches) > 0 {
+		next := len(capped.Matches)*maxOutBytes/len(raw) - 1
+		next = max(0, min(next, len(capped.Matches)-1))
+		capped.Matches = capped.Matches[:next]
+		capped.Truncated = true
+		if capped.Note == "" {
+			capped.Note = "results capped to fit max_output_bytes"
+		}
+		raw, err = json.Marshal(capped)
+		if err != nil {
+			return "[]"
+		}
+	}
+	return string(raw)
 }
 
 func rewriteAndCheckPaths(toolName string, args map[string]any, ws WorkspaceConfig) error {
@@ -115,19 +270,23 @@ func rewriteAndCheckPaths(toolName string, args map[string]any, ws WorkspaceConf
 		args[key] = abs
 
 	case "glob":
-		rawRoot, key := firstStringArg(args, "root", "path")
+		rawRoot, _ := firstStringArg(args, "root", "path")
 		if rawRoot == "" {
 			rawRoot = "."
-			key = "root"
 		}
-		absRoot, err := resolveInsideRoot(ws.Root, rawRoot, nil)
+		absRoot, err := resolveInsideRoot(ws.Root, rawRoot, ws.DenyPaths)
 		if err != nil {
 			return err
 		}
-		args[key] = absRoot
+		delete(args, "path")
+		args["root"] = absRoot
 		args["include_hidden"] = false
-		if pat, _ := args["pattern"].(string); pat != "" && (filepath.IsAbs(pat) || strings.Contains(pat, "..")) {
-			return fmt.Errorf("glob pattern must be relative and cannot contain '..'")
+		if pat, ok := args["pattern"].(string); ok {
+			pat = strings.TrimSpace(pat)
+			if pat != "" && (filepath.IsAbs(pat) || strings.HasPrefix(pat, "~") || strings.Contains(pat, "..")) {
+				return fmt.Errorf("glob pattern must be relative and cannot contain '..' or '~'")
+			}
+			args["pattern"] = pat
 		}
 
 	case "grep", "code_map":
@@ -140,9 +299,7 @@ func rewriteAndCheckPaths(toolName string, args map[string]any, ws WorkspaceConf
 			return err
 		}
 		args["path"] = abs
-		if toolName == "grep" {
-			args["include_hidden"] = false
-		}
+		args["include_hidden"] = false
 	}
 	return nil
 }
@@ -154,7 +311,7 @@ func filterDeniedResult(toolName string, res *models.ToolResult, ws WorkspaceCon
 		if err := json.Unmarshal([]byte(res.Content), &list); err == nil {
 			filtered := make([]string, 0, len(list))
 			for _, p := range list {
-				if !isDeniedPath(ws.Root, p, ws.DenyPaths) {
+				if isAllowedWorkspacePath(ws, p) {
 					filtered = append(filtered, p)
 				}
 			}
@@ -163,16 +320,11 @@ func filterDeniedResult(toolName string, res *models.ToolResult, ws WorkspaceCon
 			}
 			return
 		}
-		var capped struct {
-			Matches   []string `json:"matches"`
-			Total     int      `json:"total"`
-			Truncated bool     `json:"truncated"`
-			Note      string   `json:"note"`
-		}
+		var capped globCappedPayload
 		if err := json.Unmarshal([]byte(res.Content), &capped); err == nil && capped.Matches != nil {
 			filtered := make([]string, 0, len(capped.Matches))
 			for _, p := range capped.Matches {
-				if !isDeniedPath(ws.Root, p, ws.DenyPaths) {
+				if isAllowedWorkspacePath(ws, p) {
 					filtered = append(filtered, p)
 				}
 			}
@@ -187,7 +339,7 @@ func filterDeniedResult(toolName string, res *models.ToolResult, ws WorkspaceCon
 			lines := strings.Split(res.Content, "\n")
 			kept := make([]string, 0, len(lines))
 			for _, line := range lines {
-				if p, ok := extractGrepLinePath(line); ok && isDeniedPath(ws.Root, p, ws.DenyPaths) {
+				if p, ok := extractGrepLinePath(line); ok && !isAllowedWorkspacePath(ws, p) {
 					continue
 				}
 				kept = append(kept, line)
@@ -205,7 +357,7 @@ func filterDeniedResult(toolName string, res *models.ToolResult, ws WorkspaceCon
 					if err := json.Unmarshal(b, &matches); err == nil {
 						filtered := matches[:0]
 						for _, m := range matches {
-							if !isDeniedPath(ws.Root, m.File, ws.DenyPaths) {
+							if isAllowedWorkspacePath(ws, m.File) {
 								filtered = append(filtered, m)
 							}
 						}
@@ -214,38 +366,135 @@ func filterDeniedResult(toolName string, res *models.ToolResult, ws WorkspaceCon
 				}
 			}
 		}
+
+	case "code_map":
+		if res.Content != "" {
+			res.Content = filterCodeMapContent(res.Content, ws)
+		}
 	}
+}
+
+func filterCodeMapContent(content string, ws WorkspaceConfig) string {
+	lines := strings.Split(content, "\n")
+	kept := make([]string, 0, len(lines))
+
+	if strings.HasPrefix(content, "===== ") || strings.Contains(content, "\n===== ") {
+		skipBlock := false
+		for _, line := range lines {
+			if rest, ok := strings.CutPrefix(line, "===== "); ok && strings.HasSuffix(rest, " =====") {
+				if idx := strings.LastIndex(rest, " ("); idx > 0 {
+					skipBlock = !isAllowedWorkspacePath(ws, rest[:idx])
+					if skipBlock {
+						continue
+					}
+				}
+			} else if isCodeMapTrailer(line) {
+				skipBlock = false
+			} else if !skipBlock && !strings.HasPrefix(line, " ") && !strings.HasPrefix(line, "[") {
+				if idx := strings.LastIndex(line, "  ("); idx > 0 && !isAllowedWorkspacePath(ws, line[:idx]) {
+					continue
+				}
+			}
+			if !skipBlock {
+				kept = append(kept, line)
+			}
+		}
+		return strings.Join(kept, "\n")
+	}
+
+	skipSym := false
+	for _, line := range lines {
+		if line == "" || strings.HasPrefix(line, "[") {
+			skipSym = false
+			kept = append(kept, line)
+			continue
+		}
+		if strings.HasPrefix(line, "  L ") {
+			if !skipSym {
+				kept = append(kept, line)
+			}
+			continue
+		}
+		if idx := strings.LastIndex(line, "  ("); idx > 0 {
+			skipSym = !isAllowedWorkspacePath(ws, line[:idx])
+			if !skipSym {
+				kept = append(kept, line)
+			}
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
+
+func isCodeMapTrailer(line string) bool {
+	return strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") &&
+		(strings.Contains(line, "files with content") ||
+			strings.Contains(line, "Showing ") ||
+			strings.Contains(line, "Use depth=api") ||
+			strings.Contains(line, "test files/dirs skipped"))
 }
 
 func extractGrepLinePath(line string) (string, bool) {
 	if idx := strings.IndexByte(line, ':'); idx > 0 {
 		return line[:idx], true
 	}
-	if idx := strings.Index(line, " ("); idx > 0 && strings.HasSuffix(line, ")") {
+	if idx := strings.LastIndex(line, " ("); idx > 0 && strings.HasSuffix(line, ")") {
 		return line[:idx], true
 	}
 	return "", false
+}
+
+func isAllowedWorkspacePath(ws WorkspaceConfig, target string) bool {
+	_, err := resolveInsideRoot(ws.Root, target, ws.DenyPaths)
+	return err == nil
 }
 
 func isDeniedPath(root, target string, denyPatterns []string) bool {
 	if len(denyPatterns) == 0 || strings.TrimSpace(target) == "" {
 		return false
 	}
+	cleanRoot := filepath.Clean(root)
 	clean := filepath.Clean(target)
 	rel := clean
 	if filepath.IsAbs(clean) {
-		if r, err := filepath.Rel(root, clean); err == nil {
-			rel = r
+		r, err := filepath.Rel(cleanRoot, clean)
+		if err != nil {
+			return false
 		}
+		rel = r
 	}
 	slashRel := filepath.ToSlash(rel)
-	base := filepath.Base(clean)
-	for _, pat := range denyPatterns {
-		if matched, _ := filepath.Match(pat, base); matched {
-			return true
+	if slashRel == "." || slashRel == "" {
+		return false
+	}
+	segs := strings.Split(slashRel, "/")
+	for _, rawPat := range denyPatterns {
+		pat := strings.TrimSpace(filepath.ToSlash(rawPat))
+		pat = strings.TrimPrefix(pat, "./")
+		pat = strings.TrimSuffix(pat, "/**")
+		pat = strings.TrimSuffix(pat, "/")
+		if pat == "" {
+			continue
 		}
-		if matched, _ := filepath.Match(pat, slashRel); matched {
-			return true
+		if !strings.Contains(pat, "/") {
+			for _, seg := range segs {
+				if matched, _ := filepath.Match(pat, seg); matched {
+					return true
+				}
+			}
+			continue
+		}
+		prefix := ""
+		for i, seg := range segs {
+			if i == 0 {
+				prefix = seg
+			} else {
+				prefix += "/" + seg
+			}
+			if matched, _ := filepath.Match(pat, prefix); matched {
+				return true
+			}
 		}
 	}
 	return false

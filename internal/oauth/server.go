@@ -34,6 +34,7 @@ type Principal struct {
 	ClientID string
 	GrantID  string
 	Scopes   []string
+	Resource string
 }
 
 type principalContextKey struct{}
@@ -96,13 +97,17 @@ func (s *Server) RegisterRoutes(mux *http.ServeMux) {
 
 func (s *Server) handleProtectedResourceMetadata(w http.ResponseWriter, r *http.Request) {
 	resource := s.cfg.ResourceURL
+	scopes := s.cfg.ScopesSupported
 	if p := strings.TrimPrefix(strings.TrimSpace(r.PathValue("path")), "/"); p != "" {
 		resource = s.cfg.Issuer + "/" + p
+		if p == "mcp/readonly" && slices.Contains(s.cfg.ScopesSupported, "mcp:read") {
+			scopes = []string{"mcp:read"}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"resource":                 resource,
 		"authorization_servers":    []string{s.cfg.Issuer},
-		"scopes_supported":         s.cfg.ScopesSupported,
+		"scopes_supported":         scopes,
 		"bearer_methods_supported": []string{"header"},
 	})
 }
@@ -230,29 +235,46 @@ func (s *Server) validateAuthorizeParams(ctx context.Context, q url.Values) (aut
 	if !slices.Contains(client.RedirectURIs, p.RedirectURI) {
 		return p, errors.New("redirect_uri does not match registered client")
 	}
+	if p.Resource != "" {
+		normRes := strings.TrimRight(p.Resource, "/")
+		if normRes != s.cfg.Issuer && !strings.HasPrefix(normRes, s.cfg.Issuer+"/") {
+			return p, errors.New("invalid resource parameter")
+		}
+	}
 	p.ClientName = client.ClientName
 	if p.ClientName == "" {
 		p.ClientName = client.ClientID
 	}
-	p.Scope = s.filterScopes(p.Scope)
+	scope, err := s.resolveScopes(p.Scope, p.Resource)
+	if err != nil {
+		return p, err
+	}
+	p.Scope = scope
 	return p, nil
 }
 
-func (s *Server) filterScopes(requested string) string {
+func (s *Server) resolveScopes(requested, resource string) (string, error) {
+	readOnlyRes := strings.TrimRight(resource, "/") == s.cfg.Issuer+"/mcp/readonly"
 	fields := strings.Fields(requested)
 	if len(fields) == 0 {
-		return strings.Join(s.cfg.ScopesSupported, " ")
+		if readOnlyRes && slices.Contains(s.cfg.ScopesSupported, "mcp:read") {
+			return "mcp:read", nil
+		}
+		return strings.Join(s.cfg.ScopesSupported, " "), nil
 	}
 	var allowed []string
 	for _, sc := range fields {
-		if slices.Contains(s.cfg.ScopesSupported, sc) && !slices.Contains(allowed, sc) {
+		if !slices.Contains(s.cfg.ScopesSupported, sc) {
+			return "", errors.New("invalid_scope: unsupported scope")
+		}
+		if readOnlyRes && sc != "mcp:read" {
+			return "", errors.New("invalid_scope: scope not permitted for readonly resource")
+		}
+		if !slices.Contains(allowed, sc) {
 			allowed = append(allowed, sc)
 		}
 	}
-	if len(allowed) == 0 {
-		return strings.Join(s.cfg.ScopesSupported, " ")
-	}
-	return strings.Join(allowed, " ")
+	return strings.Join(allowed, " "), nil
 }
 
 const csrfCookieName = "deepai_oauth_csrf"
@@ -508,6 +530,17 @@ func (s *Server) RequireBearer(requiredScope string, next http.Handler) http.Han
 			))
 			http.Error(w, "invalid token", http.StatusUnauthorized)
 			return
+		}
+
+		if normRes := strings.TrimRight(p.Resource, "/"); normRes != "" && normRes != s.cfg.Issuer {
+			wantRes := strings.TrimRight(s.cfg.Issuer+r.URL.Path, "/")
+			if normRes != wantRes {
+				w.Header().Set("WWW-Authenticate", fmt.Sprintf(
+					`Bearer error="invalid_token", resource_metadata="%s", scope="%s"`, resourceMetaURL, requiredScope,
+				))
+				http.Error(w, "token resource mismatch", http.StatusUnauthorized)
+				return
+			}
 		}
 
 		if requiredScope != "" && !slices.Contains(p.Scopes, requiredScope) {
