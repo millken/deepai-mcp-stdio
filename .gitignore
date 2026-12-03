@@ -1,0 +1,7 @@
+.run/
+bin/
+config.local.yaml
+config.yaml
+*.db
+*.db-wal
+*.db-shm
