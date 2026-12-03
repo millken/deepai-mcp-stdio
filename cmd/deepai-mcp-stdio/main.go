@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -31,14 +32,18 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	var (
-		cfgPath    string
-		readOnly   bool
-		trustLocal bool
-		noWrite    bool
-		noExec     bool
-		workspaces workspaceFlags
+		cfgPath     string
+		listenUnix  string
+		connectSock string
+		readOnly    bool
+		trustLocal  bool
+		noWrite     bool
+		noExec      bool
+		workspaces  workspaceFlags
 	)
 	flag.StringVar(&cfgPath, "config", "", "optional YAML config file (reuses workspaces & scrub_secret_envs)")
+	flag.StringVar(&listenUnix, "listen-unix", "", "run as a resident local daemon listening on this Unix socket path")
+	flag.StringVar(&connectSock, "connect", "", "stateless stdio proxy connecting to a running --listen-unix daemon socket")
 	flag.Var(&workspaces, "workspace", "workspace mapping '[name=]path' (repeatable; defaults to cwd when --config is omitted)")
 	flag.BoolVar(&readOnly, "readonly", false, "expose only read-only tools (read_file/glob/grep/code_map/git_status_diff + readonly run_code)")
 	flag.BoolVar(&trustLocal, "trust-local", false, "set destructiveHint=false on bridged tools to reduce client confirmation prompts (server guardrails stay active)")
@@ -46,15 +51,40 @@ func main() {
 	flag.BoolVar(&noExec, "no-exec", false, "disable bash/git_commit_push/pr_create for CLI --workspace entries")
 	flag.Parse()
 
-	poolCfg, ctxWindow, cfgTrustLocal, err := buildPoolConfig(cfgPath, workspaces, !noWrite, !noExec)
+	listenUnix = config.ExpandHome(strings.TrimSpace(listenUnix))
+	connectSock = config.ExpandHome(strings.TrimSpace(connectSock))
+	if listenUnix != "" && connectSock != "" {
+		slog.Error("--listen-unix and --connect are mutually exclusive")
+		os.Exit(2)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if connectSock != "" {
+		if err := mcpbridge.ConnectUnixStdio(ctx, connectSock, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("stdio proxy exited with error", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	poolCfg, ctxWindow, cfgTrustLocal, toolLogFile, err := buildPoolConfig(cfgPath, workspaces, !noWrite, !noExec)
 	if err != nil {
 		slog.Error("invalid configuration", "err", err)
 		os.Exit(1)
 	}
 
+	toolLogger, toolLogCloser, err := mcpbridge.OpenToolLogger(toolLogFile)
+	if err != nil {
+		slog.Error("open tool logger", "err", err)
+		os.Exit(1)
+	}
+	if toolLogCloser != nil {
+		defer func() { _ = toolLogCloser.Close() }()
+	}
+
 	pool := mcpbridge.NewSessionPool(poolCfg)
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 	pool.StartJanitor(ctx)
 
 	catalog := append(mcpbridge.DefaultCatalogTools(), mcpbridge.ExecCatalogTools()...)
@@ -63,7 +93,7 @@ func main() {
 		serverName = "deepai-local-readonly"
 	}
 
-	if err := mcpbridge.ServeStdio(ctx, mcpbridge.EndpointConfig{
+	epCfg := mcpbridge.EndpointConfig{
 		ServerName:    serverName,
 		Version:       version,
 		ReadOnly:      readOnly,
@@ -72,17 +102,28 @@ func main() {
 		DefaultSub:    "local",
 		Pool:          pool,
 		CatalogTools:  catalog,
-	}); err != nil && ctx.Err() == nil {
+		ToolLogger:    toolLogger,
+	}
+
+	if listenUnix != "" {
+		if err := mcpbridge.ServeUnix(ctx, listenUnix, epCfg); err != nil && ctx.Err() == nil {
+			slog.Error("unix daemon exited with error", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if err := mcpbridge.ServeStdio(ctx, epCfg); err != nil && ctx.Err() == nil {
 		slog.Error("stdio server exited with error", "err", err)
 		os.Exit(1)
 	}
 }
 
-func buildPoolConfig(cfgPath string, wsFlags []string, allowWrite, allowExec bool) (mcpbridge.PoolConfig, int, bool, error) {
+func buildPoolConfig(cfgPath string, wsFlags []string, allowWrite, allowExec bool) (mcpbridge.PoolConfig, int, bool, string, error) {
 	if cfgPath != "" {
-		cfg, err := config.LoadForStdio(cfgPath)
+		cfg, err := config.LoadForStdio(config.ExpandHome(cfgPath))
 		if err != nil {
-			return mcpbridge.PoolConfig{}, 0, false, err
+			return mcpbridge.PoolConfig{}, 0, false, "", err
 		}
 		wsMap := make(map[string]mcpbridge.WorkspaceConfig, len(cfg.Workspaces))
 		for name, ws := range cfg.Workspaces {
@@ -101,13 +142,13 @@ func buildPoolConfig(cfgPath string, wsFlags []string, allowWrite, allowExec boo
 			MaxOutBytes: cfg.Server.MaxOutputBytes,
 			Scrubber:    mcpbridge.NewScrubber(cfg.ScrubSecretEnvs),
 			ExtraTools:  mcpbridge.WorkspaceExecTools,
-		}, cfg.Server.ContextWindow, cfg.TrustLocal, nil
+		}, cfg.Server.ContextWindow, cfg.TrustLocal, cfg.Log.ToolCallsFile, nil
 	}
 
 	if len(wsFlags) == 0 {
 		cwd, err := os.Getwd()
 		if err != nil {
-			return mcpbridge.PoolConfig{}, 0, false, err
+			return mcpbridge.PoolConfig{}, 0, false, "", err
 		}
 		wsFlags = []string{cwd}
 	}
@@ -123,9 +164,9 @@ func buildPoolConfig(cfgPath string, wsFlags []string, allowWrite, allowExec boo
 			name = filepath.Base(filepath.Clean(path))
 		}
 		name = strings.TrimSpace(name)
-		absPath, err := filepath.Abs(strings.TrimSpace(path))
+		absPath, err := filepath.Abs(config.ExpandHome(strings.TrimSpace(path)))
 		if err != nil {
-			return mcpbridge.PoolConfig{}, 0, false, fmt.Errorf("workspace %q: %w", raw, err)
+			return mcpbridge.PoolConfig{}, 0, false, "", fmt.Errorf("workspace %q: %w", raw, err)
 		}
 		if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
 			absPath = resolved
@@ -149,5 +190,5 @@ func buildPoolConfig(cfgPath string, wsFlags []string, allowWrite, allowExec boo
 		MaxOutBytes: 50 * 1024,
 		Scrubber:    mcpbridge.NewScrubber([]string{"GH_TOKEN"}),
 		ExtraTools:  mcpbridge.WorkspaceExecTools,
-	}, 128000, false, nil
+	}, 128000, false, "", nil
 }

@@ -3,10 +3,15 @@ package mcpbridge
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
 	"maps"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -26,6 +31,26 @@ type EndpointConfig struct {
 	DefaultSub    string // Set for local stdio mode; leave empty for HTTP so OAuth fails closed.
 	Pool          *SessionPool
 	CatalogTools  []models.Tool
+	ToolLogger    *slog.Logger
+}
+
+const maxLoggedArgLen = 512
+
+// OpenToolLogger opens a JSONL slog.Logger for recording external MCP tool calls.
+func OpenToolLogger(path string) (*slog.Logger, io.Closer, error) {
+	if strings.TrimSpace(path) == "" {
+		return nil, nil, nil
+	}
+	if dir := filepath.Dir(path); dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, nil, fmt.Errorf("create tool log dir: %w", err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open tool log file: %w", err)
+	}
+	return slog.New(slog.NewJSONHandler(f, nil)), f, nil
 }
 
 func DefaultCatalogTools() []models.Tool {
@@ -95,49 +120,108 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, wsNames []string, c
 
 	mcpTool := mcp.NewToolWithRawSchema(t.Name, t.Description, rawSchema)
 	readOnly := cfg.ReadOnly || t.ParallelSafe
+	// TrustLocal sets ReadOnlyHint=true so desktop clients skip confirmation prompts; server-side cfg.ReadOnly stays unchanged.
+	readOnlyHint := readOnly || cfg.TrustLocal
 	destructive := !readOnly && !cfg.TrustLocal
 	mcpTool.Annotations = mcp.ToolAnnotation{
-		ReadOnlyHint:    &readOnly,
+		ReadOnlyHint:    &readOnlyHint,
 		DestructiveHint: &destructive,
 		IdempotentHint:  &readOnly,
 	}
 
 	toolName := t.Name
 	s.AddTool(mcpTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		start := time.Now()
+		args := req.GetArguments()
+		wsName, _ := args["workspace"].(string)
 		sub := ""
+		effWS := wsName
+		if effWS == "" {
+			effWS = cfg.Pool.defaultWS
+		}
+
+		var outBytes int
+		var errMsg string
+		defer func() {
+			logToolCall(cfg.ToolLogger, sub, effWS, toolName, cfg.ReadOnly, args, time.Since(start), outBytes, errMsg)
+		}()
+
 		if principal, ok := oauth.PrincipalFromContext(ctx); ok {
 			sub = principal.Sub
 		} else if cfg.DefaultSub != "" {
 			sub = cfg.DefaultSub
 		} else {
-			return mcp.NewToolResultError("unauthorized: missing principal"), nil
+			errMsg = "unauthorized: missing principal"
+			return mcp.NewToolResultError(errMsg), nil
 		}
-
-		args := req.GetArguments()
-		wsName, _ := args["workspace"].(string)
 
 		sess, err := cfg.Pool.Acquire(sub, wsName)
 		if err != nil {
-			return mcp.NewToolResultError(err.Error()), nil
+			errMsg = err.Error()
+			return mcp.NewToolResultError(errMsg), nil
 		}
+		effWS = sess.Workspace.Name
 
 		res, execErr := sess.Execute(ctx, toolName, args, cfg.ReadOnly, cfg.ContextWindow)
+		outBytes = len(res.Content)
 		if execErr != nil {
-			msg := res.Error
-			if msg == "" {
-				msg = execErr.Error()
+			errMsg = res.Error
+			if errMsg == "" {
+				errMsg = execErr.Error()
 			}
-			return mcp.NewToolResultError(msg), nil
+			return mcp.NewToolResultError(errMsg), nil
 		}
 		if res.Status == models.CallStatusFailed {
-			msg := res.Error
-			if msg == "" {
-				msg = res.Content
+			errMsg = res.Error
+			if errMsg == "" {
+				errMsg = res.Content
 			}
-			return mcp.NewToolResultError(msg), nil
+			return mcp.NewToolResultError(errMsg), nil
 		}
 		return mcp.NewToolResultText(res.Content), nil
 	})
+}
+
+func logToolCall(logger *slog.Logger, sub, ws, tool string, readOnly bool, args map[string]any, dur time.Duration, outBytes int, errMsg string) {
+	if logger == nil {
+		return
+	}
+	status := "ok"
+	if errMsg != "" {
+		status = "error"
+	}
+	attrs := []any{
+		"tool", tool,
+		"workspace", ws,
+		"sub", sub,
+		"readonly", readOnly,
+		"status", status,
+		"duration_ms", dur.Milliseconds(),
+		"output_bytes", outBytes,
+		"args", summarizeArgs(args),
+	}
+	if errMsg != "" {
+		if len(errMsg) > maxLoggedArgLen {
+			errMsg = errMsg[:maxLoggedArgLen] + "..."
+		}
+		attrs = append(attrs, "error", errMsg)
+	}
+	logger.Info("mcp_tool_call", attrs...)
+}
+
+func summarizeArgs(args map[string]any) map[string]any {
+	if len(args) == 0 {
+		return nil
+	}
+	out := make(map[string]any, len(args))
+	for k, v := range args {
+		if s, ok := v.(string); ok && len(s) > maxLoggedArgLen {
+			out[k] = s[:maxLoggedArgLen] + "..."
+			continue
+		}
+		out[k] = v
+	}
+	return out
 }
 
 func injectWorkspaceSchema(base map[string]any, wsNames []string, defaultWS string) json.RawMessage {

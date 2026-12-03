@@ -2,6 +2,7 @@ package mcpbridge
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,5 +121,57 @@ func TestSecretScrubbing(t *testing.T) {
 	}
 	if strings.Contains(res.Content, fakeTok) || !strings.Contains(res.Content, "[REDACTED:SECRET]") {
 		t.Fatalf("secret was not scrubbed: %q", res.Content)
+	}
+}
+
+func TestToolCallLogging(t *testing.T) {
+	logPath := filepath.Join(t.TempDir(), "logs", "tools.jsonl")
+	logger, closer, err := OpenToolLogger(logPath)
+	if err != nil {
+		t.Fatalf("OpenToolLogger: %v", err)
+	}
+	defer closer.Close()
+
+	longScript := strings.Repeat("a", maxLoggedArgLen+50)
+	logToolCall(logger, "local", "deepai", "run_code", true, map[string]any{
+		"workspace": "deepai",
+		"script":    longScript,
+	}, 12*time.Millisecond, 256, "")
+	logToolCall(logger, "local", "deepai", "read_file", true, map[string]any{
+		"path": "missing.go",
+	}, 2*time.Millisecond, 0, "file not found")
+
+	if err := closer.Close(); err != nil {
+		t.Fatalf("close logger: %v", err)
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log file: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 log lines, got %d: %s", len(lines), string(data))
+	}
+
+	var first map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
+		t.Fatalf("unmarshal line 0: %v", err)
+	}
+	if first["tool"] != "run_code" || first["workspace"] != "deepai" || first["status"] != "ok" {
+		t.Fatalf("unexpected first record: %+v", first)
+	}
+	argsMap, _ := first["args"].(map[string]any)
+	gotScript, _ := argsMap["script"].(string)
+	if len(gotScript) != maxLoggedArgLen+3 || !strings.HasSuffix(gotScript, "...") {
+		t.Fatalf("expected truncated script, got len=%d", len(gotScript))
+	}
+
+	var second map[string]any
+	if err := json.Unmarshal([]byte(lines[1]), &second); err != nil {
+		t.Fatalf("unmarshal line 1: %v", err)
+	}
+	if second["status"] != "error" || second["error"] != "file not found" {
+		t.Fatalf("unexpected second record: %+v", second)
 	}
 }

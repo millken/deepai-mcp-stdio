@@ -23,6 +23,9 @@ oauth:
 
 trust_local: false
 
+log:
+  tool_calls_file: ""
+
 scrub_secret_envs:
   - "GH_TOKEN"
   - "DEEPAI_MCP_TOTP_SECRET"

@@ -1,0 +1,300 @@
+package mcpbridge
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func newShortSocketPath(t *testing.T) string {
+	t.Helper()
+	// macOS sockaddr_un.sun_path is capped at 104 bytes; t.TempDir() paths exceed that.
+	dir, err := os.MkdirTemp("/tmp", "deepai-uds-*")
+	if err != nil {
+		t.Fatalf("MkdirTemp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, "mcp.sock")
+}
+
+func startTestUnixDaemon(t *testing.T, pool *SessionPool, trustLocal bool) string {
+	t.Helper()
+	sockPath := newShortSocketPath(t)
+	ctx, cancel := context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ServeUnix(ctx, sockPath, EndpointConfig{
+			ServerName: "deepai-local",
+			Version:    "0.1.0",
+			TrustLocal: trustLocal,
+			DefaultSub: "local",
+			Pool:       pool,
+		})
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		if err := <-errCh; err != nil {
+			t.Errorf("ServeUnix returned error: %v", err)
+		}
+	})
+
+	if err := waitUnixDaemonReady(ctx, sockPath); err != nil {
+		t.Fatalf("daemon did not become ready: %v", err)
+	}
+	return sockPath
+}
+
+func runStdioSession(t *testing.T, sockPath string, requests []map[string]any) []map[string]any {
+	t.Helper()
+	var inBuf, outBuf bytes.Buffer
+	for _, req := range requests {
+		b, err := json.Marshal(req)
+		if err != nil {
+			t.Fatalf("marshal request: %v", err)
+		}
+		inBuf.Write(b)
+		inBuf.WriteByte('\n')
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := ConnectUnixStdio(ctx, sockPath, &inBuf, &outBuf); err != nil {
+		t.Fatalf("ConnectUnixStdio failed: %v", err)
+	}
+
+	rawOut := strings.TrimSpace(outBuf.String())
+	if rawOut == "" {
+		return nil
+	}
+	lines := strings.Split(rawOut, "\n")
+	resps := make([]map[string]any, 0, len(lines))
+	for i, line := range lines {
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("response line %d is not valid single-line JSON: %v\nline=%q", i, err, line)
+		}
+		resps = append(resps, m)
+	}
+	return resps
+}
+
+func TestUnixDaemonPersistsReadTrackerAcrossStdioRestarts(t *testing.T) {
+	pool, dir := setupTestPool(t)
+	sockPath := startTestUnixDaemon(t, pool, true)
+
+	fi, err := os.Lstat(sockPath)
+	if err != nil {
+		t.Fatalf("Lstat socket: %v", err)
+	}
+	if got := fi.Mode().Perm(); got != 0o600 {
+		t.Fatalf("socket perm = %o, want 0600", got)
+	}
+
+	// Stdio process #1: initialize + notification (must emit 0 lines) + tools/list + read_file, then disconnect (EOF).
+	resps1 := runStdioSession(t, sockPath, []map[string]any{
+		{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "initialize",
+			"params": map[string]any{
+				"protocolVersion": "2025-03-26",
+				"clientInfo":      map[string]any{"name": "gemini-desktop", "version": "1.0"},
+			},
+		},
+		{
+			"jsonrpc": "2.0",
+			"method":  "notifications/initialized",
+		},
+		{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/list",
+		},
+		{
+			"jsonrpc": "2.0",
+			"id":      3,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "read_file",
+				"arguments": map[string]any{"path": "hello.txt"},
+			},
+		},
+	})
+	if len(resps1) != 3 {
+		t.Fatalf("session #1 got %d responses, want 3 (notification must not emit output): %+v", len(resps1), resps1)
+	}
+	raw1, _ := json.Marshal(resps1)
+	if !strings.Contains(string(raw1), `"destructiveHint":false`) {
+		t.Fatalf("expected trust_local destructiveHint=false in tools/list: %s", string(raw1))
+	}
+
+	// Stdio process #2: fresh connection calls edit_file WITHOUT re-reading hello.txt;
+	// succeeds because ReadTracker state lives in the resident daemon's SessionPool.
+	resps2 := runStdioSession(t, sockPath, []map[string]any{
+		{
+			"jsonrpc": "2.0",
+			"id":      10,
+			"method":  "initialize",
+			"params": map[string]any{
+				"protocolVersion": "2025-03-26",
+				"clientInfo":      map[string]any{"name": "gemini-desktop", "version": "1.0"},
+			},
+		},
+		{
+			"jsonrpc": "2.0",
+			"id":      11,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "edit_file",
+				"arguments": map[string]any{
+					"path":       "hello.txt",
+					"old_string": "line1",
+					"new_string": "PERSISTED_ACROSS_STDIO_RESTART",
+				},
+			},
+		},
+	})
+	if len(resps2) != 2 {
+		t.Fatalf("session #2 got %d responses, want 2: %+v", len(resps2), resps2)
+	}
+	for _, r := range resps2 {
+		if r["error"] != nil {
+			t.Fatalf("unexpected RPC error in session #2: %+v", r)
+		}
+		if resObj, ok := r["result"].(map[string]any); ok && resObj["isError"] == true {
+			t.Fatalf("edit_file failed across stdio restart: %+v", r)
+		}
+	}
+
+	gotBytes, err := os.ReadFile(filepath.Join(dir, "hello.txt"))
+	if err != nil {
+		t.Fatalf("read hello.txt: %v", err)
+	}
+	if !strings.Contains(string(gotBytes), "PERSISTED_ACROSS_STDIO_RESTART") {
+		t.Fatalf("hello.txt was not updated: %q", string(gotBytes))
+	}
+}
+
+func TestUnixStdioLargePayloadAndConcurrentCalls(t *testing.T) {
+	pool, dir := setupTestPool(t)
+	sockPath := startTestUnixDaemon(t, pool, true)
+
+	// 1. Payload > 64 KiB (exceeds Go bufio.Scanner default MaxScanTokenSize).
+	largeContent := strings.Repeat("0123456789abcdef", 8*1024) // 128 KiB
+	resps := runStdioSession(t, sockPath, []map[string]any{
+		{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "write_file",
+				"arguments": map[string]any{
+					"path":    "large.txt",
+					"content": largeContent,
+				},
+			},
+		},
+	})
+	if len(resps) != 1 || resps[0]["error"] != nil {
+		t.Fatalf("large write_file failed: %+v", resps)
+	}
+	diskLarge, err := os.ReadFile(filepath.Join(dir, "large.txt"))
+	if err != nil || string(diskLarge) != largeContent {
+		t.Fatalf("large.txt len = %d (err=%v), want %d", len(diskLarge), err, len(largeContent))
+	}
+
+	// 2. Concurrent burst of 8 requests on a single stdio stream must return 8 valid JSON-RPC lines.
+	const burst = 8
+	reqs := make([]map[string]any, 0, burst)
+	for i := range burst {
+		reqs = append(reqs, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      100 + i,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "read_file",
+				"arguments": map[string]any{"path": "hello.txt"},
+			},
+		})
+	}
+	burstResps := runStdioSession(t, sockPath, reqs)
+	if len(burstResps) != burst {
+		t.Fatalf("got %d responses for concurrent burst, want %d", len(burstResps), burst)
+	}
+	seenIDs := make(map[int]bool, burst)
+	for _, r := range burstResps {
+		idFloat, ok := r["id"].(float64)
+		if !ok {
+			t.Fatalf("missing numeric id in response: %+v", r)
+		}
+		seenIDs[int(idFloat)] = true
+	}
+	if len(seenIDs) != burst {
+		t.Fatalf("unique response IDs = %d, want %d", len(seenIDs), burst)
+	}
+}
+
+func TestServeUnixSocketSafetyAndStaleRecovery(t *testing.T) {
+	pool, _ := setupTestPool(t)
+	liveSock := startTestUnixDaemon(t, pool, false)
+
+	// 1. Second ServeUnix against a live daemon socket must fail without unlinking it.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	err := ServeUnix(ctx, liveSock, EndpointConfig{ServerName: "dup", Version: "0.1.0", Pool: pool})
+	if err == nil || !strings.Contains(err.Error(), "already listening") {
+		t.Fatalf("expected 'already listening' error, got: %v", err)
+	}
+	if err := probeUnixDaemon(ctx, liveSock, 500*time.Millisecond); err != nil {
+		t.Fatalf("live daemon broken after duplicate ServeUnix attempt: %v", err)
+	}
+
+	// 2. Passing a regular file path must fail without deleting the file.
+	regFile := filepath.Join(filepath.Dir(liveSock), "keep.yaml")
+	if err := os.WriteFile(regFile, []byte("keep: true\n"), 0o600); err != nil {
+		t.Fatalf("write keep.yaml: %v", err)
+	}
+	err = ServeUnix(ctx, regFile, EndpointConfig{ServerName: "bad", Version: "0.1.0", Pool: pool})
+	if err == nil || !strings.Contains(err.Error(), "non-socket") {
+		t.Fatalf("expected non-socket error, got: %v", err)
+	}
+	if _, err := os.Stat(regFile); err != nil {
+		t.Fatalf("regular file was removed: %v", err)
+	}
+
+	// 3. Stale dead socket file left on disk must be automatically cleaned up and rebound.
+	staleSock := newShortSocketPath(t)
+	ln, err := net.Listen("unix", staleSock)
+	if err != nil {
+		t.Fatalf("create stale socket: %v", err)
+	}
+	ln.(*net.UnixListener).SetUnlinkOnClose(false)
+	_ = ln.Close()
+
+	staleCtx, staleCancel := context.WithCancel(context.Background())
+	doneCh := make(chan error, 1)
+	go func() {
+		doneCh <- ServeUnix(staleCtx, staleSock, EndpointConfig{
+			ServerName: "recovered",
+			Version:    "0.1.0",
+			Pool:       pool,
+		})
+	}()
+	if err := waitUnixDaemonReady(staleCtx, staleSock); err != nil {
+		staleCancel()
+		t.Fatalf("failed to recover stale socket: %v", err)
+	}
+	staleCancel()
+	if err := <-doneCh; err != nil {
+		t.Fatalf("recovered ServeUnix returned error: %v", err)
+	}
+}

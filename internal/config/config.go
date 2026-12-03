@@ -15,6 +15,7 @@ type Config struct {
 	Server           ServerConfig               `yaml:"server"`
 	OAuth            OAuthConfig                `yaml:"oauth"`
 	TrustLocal       bool                       `yaml:"trust_local"`
+	Log              LogConfig                  `yaml:"log"`
 	ScrubSecretEnvs  []string                   `yaml:"scrub_secret_envs"`
 	DefaultWorkspace string                     `yaml:"default_workspace"`
 	Workspaces       map[string]WorkspaceConfig `yaml:"workspaces"`
@@ -44,6 +45,10 @@ type WorkspaceConfig struct {
 	AllowWrite bool     `yaml:"allow_write"`
 	AllowExec  bool     `yaml:"allow_exec"`
 	DenyPaths  []string `yaml:"deny_paths"`
+}
+
+type LogConfig struct {
+	ToolCallsFile string `yaml:"tool_calls_file"`
 }
 
 func Load(path string) (*Config, error) {
@@ -143,5 +148,19 @@ func (c *Config) normalizeAndValidate(requirePublicURL bool) error {
 	} else if _, ok := c.Workspaces[c.DefaultWorkspace]; !ok {
 		return fmt.Errorf("default_workspace %q not found in workspaces", c.DefaultWorkspace)
 	}
+
+	c.Log.ToolCallsFile = ExpandHome(strings.TrimSpace(c.Log.ToolCallsFile))
 	return nil
+}
+
+func ExpandHome(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
 }

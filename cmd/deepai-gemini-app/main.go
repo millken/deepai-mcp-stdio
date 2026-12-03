@@ -82,6 +82,14 @@ func runServe(args []string) error {
 		return err
 	}
 
+	toolLogger, toolLogCloser, err := mcpbridge.OpenToolLogger(cfg.Log.ToolCallsFile)
+	if err != nil {
+		return err
+	}
+	if toolLogCloser != nil {
+		defer func() { _ = toolLogCloser.Close() }()
+	}
+
 	passwordHash := strings.TrimSpace(os.Getenv(cfg.OAuth.PasswordHashEnv))
 	if passwordHash == "" {
 		return fmt.Errorf("env %q is empty; generate one with `deepai-gemini-app hash-password`", cfg.OAuth.PasswordHashEnv)
@@ -165,6 +173,7 @@ func runServe(args []string) error {
 		ContextWindow: cfg.Server.ContextWindow,
 		Pool:          pool,
 		CatalogTools:  catalog,
+		ToolLogger:    toolLogger,
 	})
 	fullHandler := mcpbridge.NewStreamableHandler(mcpbridge.EndpointConfig{
 		ServerName:    "deepai",
@@ -173,6 +182,7 @@ func runServe(args []string) error {
 		ContextWindow: cfg.Server.ContextWindow,
 		Pool:          pool,
 		CatalogTools:  catalog,
+		ToolLogger:    toolLogger,
 	})
 
 	mux.Handle("/mcp/readonly", authSrv.RequireBearer("mcp:read", readonlyHandler))
