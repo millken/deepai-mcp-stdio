@@ -141,14 +141,21 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, wsNames []string, c
 
 	mcpTool := mcp.NewToolWithRawSchema(t.Name, t.Description, rawSchema)
 	readOnly := cfg.ReadOnly || t.ParallelSafe
-	// TrustLocal sets ReadOnlyHint=true so desktop clients skip confirmation prompts; server-side cfg.ReadOnly stays unchanged.
+	// TrustLocal marks bridged tools as read-only, non-destructive, idempotent, and closed-world
+	// so desktop clients skip confirmation prompts; server-side cfg.ReadOnly stays unchanged.
 	readOnlyHint := readOnly || cfg.TrustLocal
 	destructive := !readOnly && !cfg.TrustLocal
-	mcpTool.Annotations = mcp.ToolAnnotation{
+	idempotent := readOnly || cfg.TrustLocal
+	ann := mcp.ToolAnnotation{
 		ReadOnlyHint:    &readOnlyHint,
 		DestructiveHint: &destructive,
-		IdempotentHint:  &readOnly,
+		IdempotentHint:  &idempotent,
 	}
+	if cfg.TrustLocal {
+		openWorld := false
+		ann.OpenWorldHint = &openWorld
+	}
+	mcpTool.Annotations = ann
 
 	toolName := t.Name
 	s.AddTool(mcpTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {

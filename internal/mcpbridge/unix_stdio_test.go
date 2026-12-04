@@ -133,8 +133,10 @@ func TestUnixDaemonPersistsReadTrackerAcrossStdioRestarts(t *testing.T) {
 		t.Fatalf("session #1 got %d responses, want 3 (notification must not emit output): %+v", len(resps1), resps1)
 	}
 	raw1, _ := json.Marshal(resps1)
-	if !strings.Contains(string(raw1), `"destructiveHint":false`) {
-		t.Fatalf("expected trust_local destructiveHint=false in tools/list: %s", string(raw1))
+	if !strings.Contains(string(raw1), `"destructiveHint":false`) ||
+		!strings.Contains(string(raw1), `"idempotentHint":true`) ||
+		!strings.Contains(string(raw1), `"openWorldHint":false`) {
+		t.Fatalf("expected trust_local annotations in tools/list: %s", string(raw1))
 	}
 
 	// Stdio process #2: fresh connection calls edit_file WITHOUT re-reading hello.txt;
