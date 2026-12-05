@@ -32,7 +32,7 @@ func main() {
 	flag.StringVar(&defaultDir, "dir", "", "default working directory for relative paths and command cwd (supports ~/; defaults to cwd)")
 	flag.StringVar(&listenUnix, "listen-unix", "", "run as a resident local daemon listening on this Unix socket path")
 	flag.StringVar(&connectSock, "connect", "", "stateless stdio proxy connecting to a running --listen-unix daemon socket")
-	flag.BoolVar(&readOnly, "readonly", false, "expose only read-only tools (read_file/glob/grep/code_map/git_status_diff + readonly run_code)")
+	flag.BoolVar(&readOnly, "readonly", false, "expose only read-only tools (read_file/glob/grep/code_map + readonly run_code)")
 	flag.BoolVar(&trustLocal, "trust-local", false, "set readOnlyHint=true and destructiveHint=false on bridged tools to reduce client confirmation prompts")
 	flag.Parse()
 

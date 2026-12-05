@@ -116,12 +116,8 @@ func TestWorkspaceBashAndGitCommitPush(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repoDir, ".env"), []byte("DB_PASS=topsecret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res, err = sess.Execute(context.Background(), "git_status_diff", map[string]any{}, true, 64000)
-	if err != nil || res.Status == models.CallStatusFailed || !strings.Contains(res.Content, "+v2") {
-		t.Fatalf("git_status_diff failed: err=%v res=%+v", err, res)
-	}
-	if strings.Contains(res.Content, ".env") || strings.Contains(res.Content, "DB_PASS") {
-		t.Fatalf("git_status_diff leaked .env: %s", res.Content)
+	if _, err := sess.Execute(context.Background(), "git_status_diff", map[string]any{}, true, 64000); err == nil {
+		t.Fatal("expected git_status_diff to be unavailable")
 	}
 
 	for _, pushCmd := range []string{"git push", "git push origin HEAD"} {

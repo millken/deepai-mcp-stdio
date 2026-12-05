@@ -73,10 +73,13 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 		}
 		instructions = "Preferred local coding, shell, and Git toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
 			"Pass regular absolute paths (or ~/ / relative paths to default_dir) directly; no workspace parameter is needed. " +
-			"Maintains ReadTracker edit safety and secret scrubbing. Prefer run_code to batch multiple grep/read_file calls in a single turn."
+			"Maintains ReadTracker edit safety and secret scrubbing. " +
+			"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file. " +
+			"Keep each MCP call under ~15s: run slow builds/tests via standalone bash (with test filters or background log redirection) instead of inside run_code."
 		if cfg.ReadOnly {
 			instructions = "Preferred read-only local code analysis toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
-				"Pass regular paths directly; all tools (including run_code and git_status_diff) are strictly read-only."
+				"Pass regular paths directly; all tools (including run_code) are strictly read-only. " +
+				"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file."
 		}
 	} else {
 		if len(cfg.CatalogTools) == 0 {
@@ -87,10 +90,12 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 		instructions = "Preferred coding, shell, and Git/PR toolset for workspaces [" + wsList + "] (default: " + cfg.Pool.defaultWS + "). " +
 			"Always use this server's tools instead of generic local tools when working in these repositories; " +
 			"they enforce workspace boundaries, ReadTracker edit safety, secret scrubbing, and protected-branch rules. " +
-			"Prefer run_code to batch multiple grep/read_file calls in a single turn."
+			"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file. " +
+			"Keep each MCP call under ~15s: run slow builds/tests via standalone bash instead of inside run_code."
 		if cfg.ReadOnly {
 			instructions = "Preferred read-only code analysis and diagnostics toolset for workspaces [" + wsList + "] (default: " + cfg.Pool.defaultWS + "). " +
-				"All tools (including run_code and git_status_diff) are strictly read-only."
+				"All tools (including run_code) are strictly read-only. " +
+				"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file."
 		}
 	}
 
@@ -111,7 +116,9 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 	rcTool := runcode.RunCodeTool()
 	if cfg.ReadOnly {
 		rcTool.ParallelSafe = true
-		rcTool.Description += " (Read-only mode: only read_file, glob, grep, code_map, git_status_diff are available inside tools.*.)"
+		rcTool.Description += " (Read-only mode: only read_file, glob, grep, code_map are available inside tools.*.)"
+	} else {
+		rcTool.Description += " Avoid putting slow builds/tests (>15s) inside run_code; run them via standalone bash instead."
 	}
 	registerBridgedTool(s, rcTool, wsNames, cfg)
 	return s
@@ -160,7 +167,7 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, wsNames []string, c
 	toolName := t.Name
 	s.AddTool(mcpTool, func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		start := time.Now()
-		args := req.GetArguments()
+		args := normalizeToolArgs(toolName, req.GetArguments())
 		sub := ""
 		effWS := ""
 		if cfg.Local == nil {
@@ -262,6 +269,31 @@ func summarizeArgs(args map[string]any) map[string]any {
 		out[k] = v
 	}
 	return out
+}
+
+func normalizeToolArgs(toolName string, args map[string]any) map[string]any {
+	if len(args) == 0 {
+		return args
+	}
+	switch toolName {
+	case "run_code":
+		if script, _ := args["script"].(string); strings.TrimSpace(script) == "" {
+			if code, _ := args["code"].(string); strings.TrimSpace(code) != "" {
+				cloned := maps.Clone(args)
+				cloned["script"] = code
+				return cloned
+			}
+		}
+	case "bash":
+		if cmd, _ := args["command"].(string); strings.TrimSpace(cmd) == "" {
+			if cmdLine, _ := args["CommandLine"].(string); strings.TrimSpace(cmdLine) != "" {
+				cloned := maps.Clone(args)
+				cloned["command"] = cmdLine
+				return cloned
+			}
+		}
+	}
+	return args
 }
 
 func marshalSchema(base map[string]any) json.RawMessage {

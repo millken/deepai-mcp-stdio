@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	defaultBashTimeout = 30 * time.Second
+	// Below ~20s desktop MCP client cutoff so timed-out commands return partial stdout/stderr instead of being cancelled.
+	defaultBashTimeout = 16 * time.Second
 	maxBashTimeout     = 60 * time.Second
 	bashOutputCap      = 50 * 1024
 	maxCaptureHead     = 3 << 20
@@ -27,12 +28,10 @@ const (
 )
 
 // ExecCatalogTools returns tool definitions for MCP schema registration.
-// ParallelSafe=true tools (git_status_diff) are also exposed on /mcp/readonly.
 func ExecCatalogTools() []models.Tool {
 	dummy := WorkspaceConfig{}
 	return []models.Tool{
 		workspaceBashTool(dummy),
-		gitStatusDiffTool(dummy),
 		gitCommitPushTool(dummy),
 		prCreateTool(dummy),
 	}
@@ -40,11 +39,10 @@ func ExecCatalogTools() []models.Tool {
 
 // WorkspaceExecTools is passed to PoolConfig.ExtraTools to bind execution tools to ws.Root.
 func WorkspaceExecTools(ws WorkspaceConfig, readOnly bool) []models.Tool {
-	out := []models.Tool{gitStatusDiffTool(ws)}
 	if readOnly || !ws.AllowExec {
-		return out
+		return nil
 	}
-	out = append(out, workspaceBashTool(ws))
+	out := []models.Tool{workspaceBashTool(ws)}
 	if ws.AllowWrite {
 		out = append(out, gitCommitPushTool(ws), prCreateTool(ws))
 	}
@@ -54,13 +52,13 @@ func WorkspaceExecTools(ws WorkspaceConfig, readOnly bool) []models.Tool {
 func workspaceBashTool(ws WorkspaceConfig) models.Tool {
 	return models.Tool{
 		Name:        "bash",
-		Description: "Run a bounded shell command inside the workspace root (default timeout 30s, max 60s). Destructive commands, sudo, pipe-to-shell, force-push, and direct pushes to protected branches are blocked. Returns JSON {stdout, stderr, exit_code}.",
+		Description: "Run a bounded shell command inside the workspace root (default timeout 16s, max 60s; desktop MCP clients often cancel around 20s, so prefer targeted test filters or redirect long builds to a log file). Destructive commands, sudo, pipe-to-shell, force-push, and direct pushes to protected branches are blocked. Returns JSON {stdout, stderr, exit_code}.",
 		Groups:      []string{"ops"},
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"command": map[string]any{"type": "string", "description": "Shell command to execute inside workspace root"},
-				"timeout": map[string]any{"type": "number", "description": "Timeout in seconds (default 30, max 60)"},
+				"timeout": map[string]any{"type": "number", "description": "Timeout in seconds (default 16, max 60)"},
 			},
 			"required": []any{"command"},
 		},
@@ -68,8 +66,7 @@ func workspaceBashTool(ws WorkspaceConfig) models.Tool {
 			if !ws.AllowExec {
 				return failedToolResult(call, "bash is disabled for this workspace"), nil
 			}
-			cmdStr, _ := call.Arguments["command"].(string)
-			cmdStr = strings.TrimSpace(cmdStr)
+			cmdStr, _ := firstStringArg(call.Arguments, "command", "CommandLine")
 			if cmdStr == "" {
 				return failedToolResult(call, "command is required"), nil
 			}
@@ -124,71 +121,6 @@ func execBashCall(ctx context.Context, call models.ToolCall, dir, cmdStr string)
 		res.Error = fmt.Sprintf("command timed out after %s (partial output in stdout/stderr): %s", timeout, string(raw))
 	}
 	return res
-}
-
-func gitStatusDiffTool(ws WorkspaceConfig) models.Tool {
-	return models.Tool{
-		Name:         "git_status_diff",
-		Description:  "Inspect git branch, working tree status, and unified diff (--no-ext-diff) in the workspace.",
-		Groups:       []string{"git"},
-		ParallelSafe: true,
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"staged": map[string]any{"type": "boolean", "description": "Show staged diff (--cached) instead of unstaged diff"},
-				"base":   map[string]any{"type": "string", "description": "Optional base ref to compare against (e.g. 'main'); shows diff stat + patch against base...HEAD"},
-				"path":   map[string]any{"type": "string", "description": "Optional relative file/directory path inside workspace to scope the diff"},
-			},
-		},
-		Handler: func(ctx context.Context, call models.ToolCall) (models.ToolResult, error) {
-			statusOut, err := runCmdInDir(ctx, ws.Root, 15*time.Second, "git", "status", "--short", "--branch")
-			if err != nil {
-				return failedToolResult(call, err.Error()), nil
-			}
-
-			diffArgs := []string{"diff", "--no-ext-diff"}
-			staged, _ := call.Arguments["staged"].(bool)
-			base, _ := call.Arguments["base"].(string)
-			base = strings.TrimSpace(base)
-			if base != "" {
-				if strings.HasPrefix(base, "-") {
-					return failedToolResult(call, "invalid base ref"), nil
-				}
-				diffArgs = append(diffArgs, base+"...HEAD")
-			} else if staged {
-				diffArgs = append(diffArgs, "--cached")
-			}
-
-			if rawPath, _ := call.Arguments["path"].(string); strings.TrimSpace(rawPath) != "" {
-				abs, rerr := resolveInsideRoot(ws.Root, rawPath, ws.DenyPaths)
-				if rerr != nil {
-					return failedToolResult(call, rerr.Error()), nil
-				}
-				rel, _ := filepath.Rel(ws.Root, abs)
-				diffArgs = append(diffArgs, "--", rel)
-			}
-
-			diffOut, err := runCmdInDir(ctx, ws.Root, 20*time.Second, "git", diffArgs...)
-			if err != nil {
-				return failedToolResult(call, err.Error()), nil
-			}
-			if len(ws.DenyPaths) > 0 {
-				statusOut = filterGitStatus(statusOut, ws)
-				diffOut = filterGitDiff(diffOut, ws)
-			}
-
-			var b strings.Builder
-			b.WriteString("## git status\n")
-			b.WriteString(strings.TrimSpace(statusOut))
-			b.WriteString("\n\n## git diff\n")
-			if strings.TrimSpace(diffOut) == "" {
-				b.WriteString("(no diff)\n")
-			} else {
-				b.WriteString(diffOut)
-			}
-			return models.ToolResult{CallID: call.ID, ToolName: call.Name, Content: b.String()}, nil
-		},
-	}
 }
 
 var validRemoteRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -430,79 +362,6 @@ func checkBashGitPushInDir(ctx context.Context, dir, cmd string) string {
 		}
 	}
 	return ""
-}
-
-func filterGitStatus(statusOut string, ws WorkspaceConfig) string {
-	lines := strings.Split(statusOut, "\n")
-	kept := make([]string, 0, len(lines))
-	for _, line := range lines {
-		if line == "" || strings.HasPrefix(line, "## ") || len(line) <= 3 {
-			kept = append(kept, line)
-			continue
-		}
-		rest := strings.TrimSpace(line[3:])
-		oldPath, newPath, hasArrow := strings.Cut(rest, " -> ")
-		oldPath = strings.Trim(oldPath, "\"")
-		if isDeniedPath(ws.Root, oldPath, ws.DenyPaths) {
-			continue
-		}
-		if hasArrow && isDeniedPath(ws.Root, strings.Trim(newPath, "\""), ws.DenyPaths) {
-			continue
-		}
-		kept = append(kept, line)
-	}
-	return strings.Join(kept, "\n")
-}
-
-func filterGitDiff(diffOut string, ws WorkspaceConfig) string {
-	if diffOut == "" {
-		return ""
-	}
-	lines := strings.Split(diffOut, "\n")
-	var kept []string
-	skipChunk := false
-	inHeader := false
-	var chunkBuf []string
-
-	flushChunk := func() {
-		if !skipChunk && len(chunkBuf) > 0 {
-			kept = append(kept, chunkBuf...)
-		}
-		chunkBuf = chunkBuf[:0]
-	}
-
-	for _, line := range lines {
-		if rest, ok := strings.CutPrefix(line, "diff --git "); ok {
-			flushChunk()
-			skipChunk = false
-			inHeader = true
-			if idx := strings.Index(rest, " b/"); idx > 0 {
-				aPath := strings.TrimPrefix(strings.Trim(rest[:idx], "\""), "a/")
-				bPath := strings.Trim(rest[idx+3:], "\"")
-				if isDeniedPath(ws.Root, aPath, ws.DenyPaths) || isDeniedPath(ws.Root, bPath, ws.DenyPaths) {
-					skipChunk = true
-				}
-			}
-			chunkBuf = append(chunkBuf, line)
-			continue
-		}
-		if inHeader {
-			if strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "Binary files ") {
-				inHeader = false
-			} else {
-				for _, pfx := range []string{"--- a/", "+++ b/", "rename from ", "rename to "} {
-					if p, ok := strings.CutPrefix(line, pfx); ok {
-						if isDeniedPath(ws.Root, strings.Trim(p, "\""), ws.DenyPaths) {
-							skipChunk = true
-						}
-					}
-				}
-			}
-		}
-		chunkBuf = append(chunkBuf, line)
-	}
-	flushChunk()
-	return strings.Join(kept, "\n")
 }
 
 func isProtectedBranch(branch string) bool {

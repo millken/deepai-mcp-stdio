@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -25,7 +26,11 @@ const (
 	maxStdioConcurrency  = 16
 	unixMCPURL           = "http://unix/mcp"
 	unixHealthURL        = "http://unix/healthz"
+	unixInstanceHeader   = "X-DeepAI-Instance"
+	toolsListChangedMsg  = `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`
 )
+
+var unixDaemonWatchInterval = 2 * time.Second
 
 // ServeUnix runs the MCP Streamable HTTP handler on a local Unix domain socket (0600)
 // so a single resident daemon retains SessionPool and ReadTracker state across
@@ -71,6 +76,7 @@ func ServeUnix(ctx context.Context, sockPath string, cfg EndpointConfig) error {
 	}
 
 	cfg.DefaultSub = cmp.Or(cfg.DefaultSub, "local")
+	instanceID := fmt.Sprintf("%d-%d", os.Getpid(), time.Now().UnixNano())
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -79,7 +85,10 @@ func ServeUnix(ctx context.Context, sockPath string, cfg EndpointConfig) error {
 	mux.Handle("/mcp", NewStreamableHandler(cfg))
 
 	srv := &http.Server{
-		Handler:           mux,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set(unixInstanceHeader, instanceID)
+			mux.ServeHTTP(w, r)
+		}),
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -119,7 +128,8 @@ func ConnectUnixStdio(ctx context.Context, sockPath string, in io.Reader, out io
 	}
 	sockPath = absSock
 
-	if err := waitUnixDaemonReady(ctx, sockPath); err != nil {
+	initInstance, err := waitUnixDaemonInstance(ctx, sockPath)
+	if err != nil {
 		return fmt.Errorf("local MCP daemon unreachable at %s (start it with `deepai-mcp-stdio --listen-unix %s ...`): %w", sockPath, sockPath, err)
 	}
 
@@ -157,7 +167,10 @@ func ConnectUnixStdio(ctx context.Context, sockPath string, in io.Reader, out io
 
 	var (
 		outMu    sync.Mutex
+		instMu   sync.Mutex
+		lastInst = initInstance
 		wg       sync.WaitGroup
+		watchWG  sync.WaitGroup
 		writeErr error
 	)
 	sem := make(chan struct{}, maxStdioConcurrency)
@@ -180,21 +193,76 @@ func ConnectUnixStdio(ctx context.Context, sockPath string, in io.Reader, out io
 		}
 	}
 
+	observeInstance := func(newInst string) {
+		newInst = strings.TrimSpace(newInst)
+		if newInst == "" {
+			return
+		}
+		instMu.Lock()
+		changed := lastInst != "" && newInst != lastInst
+		if lastInst == "" || changed {
+			lastInst = newInst
+		}
+		instMu.Unlock()
+		if changed {
+			client.CloseIdleConnections()
+			writeLine([]byte(toolsListChangedMsg))
+		}
+	}
+
+	watchCtx, watchCancel := context.WithCancel(ctx)
+	defer watchCancel()
+	if unixDaemonWatchInterval > 0 {
+		watchWG.Add(1)
+		go func() {
+			defer watchWG.Done()
+			lastStat := socketStatKey(sockPath)
+			ticker := time.NewTicker(unixDaemonWatchInterval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-watchCtx.Done():
+					return
+				case <-ticker.C:
+					curStat := socketStatKey(sockPath)
+					if curStat == lastStat && curStat != "" {
+						continue
+					}
+					inst, err := probeUnixDaemonInstance(watchCtx, sockPath, 500*time.Millisecond)
+					if err != nil {
+						lastStat = ""
+						continue
+					}
+					lastStat = socketStatKey(sockPath)
+					if watchCtx.Err() == nil {
+						observeInstance(inst)
+					}
+				}
+			}
+		}()
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
+			watchCancel()
 			wg.Wait()
+			watchWG.Wait()
 			return ctx.Err()
 		case item, ok := <-linesCh:
 			if !ok {
+				watchCancel()
 				wg.Wait()
+				watchWG.Wait()
 				outMu.Lock()
 				err := writeErr
 				outMu.Unlock()
 				return err
 			}
 			if item.err != nil {
+				watchCancel()
 				wg.Wait()
+				watchWG.Wait()
 				return item.err
 			}
 			trimmed := bytes.TrimSpace(item.line)
@@ -205,7 +273,9 @@ func ConnectUnixStdio(ctx context.Context, sockPath string, in io.Reader, out io
 			select {
 			case sem <- struct{}{}:
 			case <-ctx.Done():
+				watchCancel()
 				wg.Wait()
+				watchWG.Wait()
 				return ctx.Err()
 			}
 
@@ -213,13 +283,13 @@ func ConnectUnixStdio(ctx context.Context, sockPath string, in io.Reader, out io
 			go func(frame []byte) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				forwardStdioFrame(ctx, client, frame, writeLine)
+				forwardStdioFrame(ctx, client, frame, writeLine, observeInstance)
 			}(trimmed)
 		}
 	}
 }
 
-func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, writeLine func([]byte)) {
+func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, writeLine func([]byte), observeInstance func(string)) {
 	reqID, hasID := extractRequestID(frame)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, unixMCPURL, bytes.NewReader(frame))
@@ -234,6 +304,7 @@ func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, w
 
 	resp, err := client.Do(req)
 	if err != nil {
+		client.CloseIdleConnections()
 		if ctx.Err() == nil {
 			slog.Error("forward frame to unix daemon failed", "err", err)
 			if hasID {
@@ -253,6 +324,7 @@ func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, w
 	}
 
 	if resp.StatusCode == http.StatusAccepted || len(bytes.TrimSpace(body)) == 0 {
+		observeInstance(resp.Header.Get(unixInstanceHeader))
 		return
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -268,9 +340,11 @@ func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, w
 		for _, ev := range extractSSEDataPayloads(body) {
 			writeLine(ev)
 		}
+		observeInstance(resp.Header.Get(unixInstanceHeader))
 		return
 	}
 	writeLine(body)
+	observeInstance(resp.Header.Get(unixInstanceHeader))
 }
 
 func extractSSEDataPayloads(raw []byte) [][]byte {
@@ -353,25 +427,35 @@ func readJSONRPCLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 }
 
 func waitUnixDaemonReady(ctx context.Context, sockPath string) error {
+	_, err := waitUnixDaemonInstance(ctx, sockPath)
+	return err
+}
+
+func waitUnixDaemonInstance(ctx context.Context, sockPath string) (string, error) {
 	var lastErr error
 	for attempt := range 4 {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
-				return ctx.Err()
+				return "", ctx.Err()
 			case <-time.After(150 * time.Millisecond):
 			}
 		}
-		if err := probeUnixDaemon(ctx, sockPath, 500*time.Millisecond); err == nil {
-			return nil
+		if inst, err := probeUnixDaemonInstance(ctx, sockPath, 500*time.Millisecond); err == nil {
+			return inst, nil
 		} else {
 			lastErr = err
 		}
 	}
-	return lastErr
+	return "", lastErr
 }
 
 func probeUnixDaemon(ctx context.Context, sockPath string, timeout time.Duration) error {
+	_, err := probeUnixDaemonInstance(ctx, sockPath, timeout)
+	return err
+}
+
+func probeUnixDaemonInstance(ctx context.Context, sockPath string, timeout time.Duration) (string, error) {
 	client := newUnixHTTPClient(sockPath, timeout)
 	defer client.CloseIdleConnections()
 
@@ -380,17 +464,28 @@ func probeUnixDaemon(ctx context.Context, sockPath string, timeout time.Duration
 
 	req, err := http.NewRequestWithContext(pctx, http.MethodGet, unixHealthURL, nil)
 	if err != nil {
-		return err
+		return "", err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return err
+		return "", err
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("unexpected healthz status %d", resp.StatusCode)
+		return "", fmt.Errorf("unexpected healthz status %d", resp.StatusCode)
 	}
-	return nil
+	return strings.TrimSpace(resp.Header.Get(unixInstanceHeader)), nil
+}
+
+func socketStatKey(sockPath string) string {
+	fi, err := os.Lstat(sockPath)
+	if err != nil {
+		return ""
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return fmt.Sprintf("%d:%d:%d", st.Dev, st.Ino, fi.ModTime().UnixNano())
+	}
+	return fmt.Sprintf("%d", fi.ModTime().UnixNano())
 }
 
 func newUnixHTTPClient(sockPath string, timeout time.Duration) *http.Client {

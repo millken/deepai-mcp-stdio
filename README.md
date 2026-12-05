@@ -9,7 +9,7 @@
   - `deepai-mcp-stdio`：零认证本地 Stdio MCP 服务端，所有日志输出至 `stderr`，严格保留 `stdout` 用于 JSON-RPC 通信；**直接按本机常规路径操作**（无 `workspace` 参数、无路径隔离与 `deny_paths`、无命令/分支拦截），支持 `--dir` / YAML 配置、`--trust-local` 本地免确认提示，以及 `--listen-unix` / `--connect` 本机常驻 Unix Socket 守护进程模式。
 - **能力与安全护栏**
   - **远程 HTTP 模式（`deepai-gemini-app`）**：保留多工作区路由（自动注入 `workspace` 参数）、符号链接解析与工作区路径隔离、`deny_paths` 黑名单、`bash` 命令黑名单与受保护分支拦截（`main`/`master`/`prod`/`release/*`）。
-  - **本地 Stdio 模式（`deepai-mcp-stdio`）**：直接使用绝对路径、`~/` 或相对 `default_dir` 的路径（`bash` 与 `git_status_diff` 支持 `cwd` 参数），不启用路径与命令黑名单。
+  - **本地 Stdio 模式（`deepai-mcp-stdio`）**：直接使用绝对路径、`~/` 或相对 `default_dir` 的路径（`bash` 支持 `cwd` 参数），不启用路径与命令黑名单。
   - **通用保护**：两模式均保留 **读前门禁（ReadTracker）**、**输出脱敏与截断**（按 `scrub_secret_envs` 与常见凭据正则脱敏）、`bash` 超时控制（默认 30s / 上限 60s）以及 `log.tool_calls_file` JSONL 审计日志（`0600` 权限）。
 
 ## 工具清单
@@ -17,7 +17,6 @@
 | 工具 | 只读模式（`/mcp/readonly` / `--readonly`） | 本地 Stdio（`deepai-mcp-stdio`） | 远程 HTTP（`/mcp`） | 说明 |
 | --- | :---: | :---: | :---: | --- |
 | `read_file` / `glob` / `grep` / `code_map` | ✅ | ✅ | ✅ | 代码浏览、搜索与结构映射 |
-| `git_status_diff` | ✅ | ✅（支持 `cwd`） | ✅ | 查看分支、工作区状态与 diff |
 | `run_code` | ✅（仅只读工具） | ✅ | ✅ | 单轮内执行 ES2023 脚本批量编排工具调用 |
 | `write_file` / `edit_file` | ❌ | ✅ | ✅ | 文件写入与原子多块/容错编辑 |
 | `bash` | ❌ | ✅（支持 `cwd`，无命令黑名单） | ✅（受控护栏） | 执行 Shell 命令（默认 30s / 上限 60s） |
@@ -126,13 +125,13 @@ curl -i -sS -X POST "https://mcp.yourdomain.com/mcp/readonly" -H "Content-Type: 
 4. **登录授权**：浏览器跳转到 `/oauth/authorize` 后，输入配置的用户名（默认 `admin`）、密码（以及可选 TOTP），点击 **Approve** 完成持久化绑定。
 5. **对话实测**：新建对话后通过 `@` 触发对应应用（Web 与手机 App 均可用）：
    - 只读测试：`@deepai 请列出 deepai 工作区下 pkg/tools/builtin 目录的所有文件，并概括 edit_file 的核心逻辑。`
-   - 读写/测试：`@deepai 在 deepai-gemini-app 工作区跑一下 go test ./... 并查看当前 git_status_diff。`
+   - 读写/测试：`@deepai 在 deepai-gemini-app 工作区跑一下 go test ./... 并查看当前 git status。`
 
 > 排查建议：绑定或调用异常时，可使用 [Gemini Apps Developer Mode](https://developers.google.com/connected-apps/mcp/dev-mode) 查看实时 JSON-RPC 与 OAuth 事件日志，同时对照本地 `deepai-gemini-app` 终端日志定位（若未跳转到 `/oauth/authorize`，常见原因为 Cloudflare WAF 拦截了 Google 侧请求）。
 
 ## 模式二：本地 Stdio MCP（`deepai-mcp-stdio`）
 
-适用于支持本地 Stdio MCP 的桌面端（如 Gemini 桌面端）或 CLI 客户端，无需公网域名、隧道、OAuth 与 `workspace` 注册表。工具直接接收常规本机路径（绝对路径、`~/` 或相对 `default_dir` 的路径），`bash` 与 `git_status_diff` 通过可选 `cwd` 参数切换目录。
+适用于支持本地 Stdio MCP 的桌面端（如 Gemini 桌面端）或 CLI 客户端，无需公网域名、隧道、OAuth 与 `workspace` 注册表。工具直接接收常规本机路径（绝对路径、`~/` 或相对 `default_dir` 的路径），`bash` 通过可选 `cwd` 参数切换目录。
 
 **方式 A：命令行零配置直接启动**
 
@@ -143,7 +142,7 @@ deepai-mcp-stdio --trust-local --dir ~/github.com
 可选参数：
 - `--dir`：相对路径与命令默认工作目录（支持 `~/` 展开，省略时默认使用当前工作目录）。
 - `--trust-local`：在本地受信任环境下将桥接工具注解设为 `readOnlyHint=true` / `destructiveHint=false`，减少桌面客户端每次写文件或执行命令时的重复确认弹窗。
-- `--readonly`：仅暴露只读工具（`read_file`/`glob`/`grep`/`code_map`/`git_status_diff` 及只读 `run_code`）。
+- `--readonly`：仅暴露只读工具（`read_file`/`glob`/`grep`/`code_map` 及只读 `run_code`）。
 
 **方式 B：复用 YAML 配置文件**
 

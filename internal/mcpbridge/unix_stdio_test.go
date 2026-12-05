@@ -1,9 +1,11 @@
 package mcpbridge
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -347,5 +349,118 @@ func TestServeUnixWaitsForInFlightRequestsOnShutdown(t *testing.T) {
 	raw, _ := json.Marshal(resps)
 	if !strings.Contains(string(raw), "DRAIN_OK") {
 		t.Fatalf("in-flight request did not complete cleanly before ServeUnix returned: %s", string(raw))
+	}
+}
+
+func TestUnixConnectNotifiesToolsListChangedOnDaemonRestart(t *testing.T) {
+	origInterval := unixDaemonWatchInterval
+	unixDaemonWatchInterval = 30 * time.Millisecond
+	t.Cleanup(func() { unixDaemonWatchInterval = origInterval })
+
+	dir := t.TempDir()
+	sockPath := newShortSocketPath(t)
+
+	startDaemon := func(readOnly bool) func() error {
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan error, 1)
+		go func() {
+			done <- ServeUnix(ctx, sockPath, EndpointConfig{
+				ServerName:   "deepai-local",
+				Version:      "0.1.0",
+				ReadOnly:     readOnly,
+				TrustLocal:   true,
+				DefaultSub:   "local",
+				Local:        NewLocalSession(LocalConfig{DefaultDir: dir}),
+				CatalogTools: LocalCatalogTools(),
+			})
+		}()
+		if err := waitUnixDaemonReady(ctx, sockPath); err != nil {
+			cancel()
+			<-done
+			t.Fatalf("daemon not ready: %v", err)
+		}
+		var stopped bool
+		return func() error {
+			if stopped {
+				return nil
+			}
+			stopped = true
+			cancel()
+			return <-done
+		}
+	}
+
+	stop1 := startDaemon(false)
+	t.Cleanup(func() { _ = stop1() })
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	proxyCtx, proxyCancel := context.WithCancel(context.Background())
+	proxyDone := make(chan error, 1)
+	go func() {
+		proxyDone <- ConnectUnixStdio(proxyCtx, sockPath, inR, outW)
+		_ = outW.Close()
+	}()
+	t.Cleanup(func() {
+		_ = inW.Close()
+		proxyCancel()
+		<-proxyDone
+	})
+
+	lines := make(chan string, 16)
+	go func() {
+		sc := bufio.NewScanner(outR)
+		sc.Buffer(make([]byte, 64*1024), 1024*1024)
+		for sc.Scan() {
+			lines <- sc.Text()
+		}
+		close(lines)
+	}()
+
+	readLine := func() string {
+		t.Helper()
+		select {
+		case line, ok := <-lines:
+			if !ok {
+				t.Fatal("stdout closed unexpectedly")
+			}
+			return line
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for stdout JSON-RPC line")
+			return ""
+		}
+	}
+
+	// 1. Initial tools/list sees full toolset (including write_file).
+	if _, err := io.WriteString(inW, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"); err != nil {
+		t.Fatal(err)
+	}
+	if line := readLine(); !strings.Contains(line, `"write_file"`) {
+		t.Fatalf("initial tools/list missing write_file: %s", line)
+	}
+
+	// 2. Restart daemon in readonly mode on the same socket.
+	if err := stop1(); err != nil {
+		t.Fatalf("daemon #1 shutdown error: %v", err)
+	}
+	stop2 := startDaemon(true)
+	t.Cleanup(func() {
+		if err := stop2(); err != nil {
+			t.Errorf("daemon #2 shutdown error: %v", err)
+		}
+	})
+
+	// 3. Long-lived --connect proxy must automatically emit notifications/tools/list_changed.
+	notif := readLine()
+	if !strings.Contains(notif, `"notifications/tools/list_changed"`) {
+		t.Fatalf("expected notifications/tools/list_changed after daemon restart, got: %s", notif)
+	}
+
+	// 4. Subsequent tools/list on the same open stdio stream reflects the restarted daemon.
+	if _, err := io.WriteString(inW, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n"); err != nil {
+		t.Fatal(err)
+	}
+	if line := readLine(); strings.Contains(line, `"write_file"`) {
+		t.Fatalf("restarted readonly daemon should not expose write_file: %s", line)
 	}
 }

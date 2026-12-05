@@ -1,0 +1,5 @@
+{
+  "name": "deepai-mcp",
+  "displayName": "DeepAI Local MCP",
+  "description": "Local coding, shell, codebase mapping, and Git MCP toolset with global priority rules."
+}

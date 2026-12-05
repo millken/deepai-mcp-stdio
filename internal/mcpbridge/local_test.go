@@ -117,7 +117,7 @@ func TestLocalUnixDaemonSchemaAndPersistence(t *testing.T) {
 	}
 	rawList, _ := json.Marshal(resps1[0])
 	listStr := string(rawList)
-	for _, forbidden := range []string{`"workspace"`, `"git_commit_push"`, `"pr_create"`} {
+	for _, forbidden := range []string{`"workspace"`, `"git_status_diff"`, `"git_commit_push"`, `"pr_create"`} {
 		if strings.Contains(listStr, forbidden) {
 			t.Fatalf("local tools/list should not contain %s: %s", forbidden, listStr)
 		}
@@ -161,5 +161,40 @@ func TestConfigLoadForStdioWithoutWorkspaces(t *testing.T) {
 	}
 	if !cfg.TrustLocal || cfg.DefaultDir == "" {
 		t.Fatalf("unexpected config: %+v", cfg)
+	}
+}
+
+func TestLocalArgAliases(t *testing.T) {
+	dir := t.TempDir()
+	sess := NewLocalSession(LocalConfig{DefaultDir: dir})
+
+	// run_code accepts "code" as an alias for "script".
+	res, err := sess.Execute(context.Background(), "run_code", map[string]any{
+		"code": "return 40 + 2;",
+	}, false, 128000)
+	if err != nil || !strings.Contains(res.Content, "42") {
+		t.Fatalf("run_code with code alias failed: err=%v status=%v content=%q error=%q", err, res.Status, res.Content, res.Error)
+	}
+
+	// bash accepts "CommandLine" as an alias for "command".
+	res, err = sess.Execute(context.Background(), "bash", map[string]any{
+		"CommandLine": "echo alias-ok",
+	}, false, 128000)
+	if err != nil || !strings.Contains(res.Content, "alias-ok") {
+		t.Fatalf("bash with CommandLine alias failed: err=%v status=%v content=%q error=%q", err, res.Status, res.Content, res.Error)
+	}
+
+	// glob accepts "cwd" as an alias for "root" instead of falling back to defaultDir.
+	subDir := t.TempDir()
+	target := filepath.Join(subDir, "needle.txt")
+	if err := os.WriteFile(target, []byte("ok\n"), 0o600); err != nil {
+		t.Fatalf("write needle.txt: %v", err)
+	}
+	res, err = sess.Execute(context.Background(), "glob", map[string]any{
+		"cwd":     subDir,
+		"pattern": "**/*.txt",
+	}, false, 128000)
+	if err != nil || !strings.Contains(res.Content, target) {
+		t.Fatalf("glob with cwd alias failed: err=%v status=%v content=%q error=%q", err, res.Status, res.Content, res.Error)
 	}
 }

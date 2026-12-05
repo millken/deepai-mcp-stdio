@@ -65,9 +65,9 @@ func (s *LocalSession) DefaultDir() string {
 
 // LocalCatalogTools returns tool definitions exposed by local stdio MCP mode.
 func LocalCatalogTools() []models.Tool {
-	out := make([]models.Tool, 0, len(DefaultCatalogTools())+2)
+	out := make([]models.Tool, 0, len(DefaultCatalogTools())+1)
 	out = append(out, DefaultCatalogTools()...)
-	out = append(out, localBashTool(""), localGitStatusDiffTool(""))
+	out = append(out, localBashTool(""))
 	return out
 }
 
@@ -78,7 +78,6 @@ func (s *LocalSession) buildRegistry(readOnly bool) *tools.Registry {
 		builtin.GlobTool(),
 		builtin.GrepTool(),
 		builtin.CodeMapTool(),
-		localGitStatusDiffTool(s.defaultDir),
 	} {
 		_ = reg.Register(wrapToolForLocal(t, s.defaultDir, s.scrubber, s.maxOutBytes))
 	}
@@ -110,7 +109,7 @@ func (s *LocalSession) Execute(ctx context.Context, toolName string, args map[st
 	call := models.ToolCall{
 		ID:        fmt.Sprintf("mcp_%s_%d", toolName, time.Now().UnixNano()),
 		Name:      toolName,
-		Arguments: args,
+		Arguments: normalizeToolArgs(toolName, args),
 		Status:    models.CallStatusPending,
 	}
 
@@ -162,9 +161,11 @@ func rewriteLocalPaths(toolName string, args map[string]any, defaultDir string) 
 		args[key] = resolveLocalPath(defaultDir, raw)
 
 	case "glob":
-		rawRoot, key := firstStringArg(args, "root", "path")
+		rawRoot, key := firstStringArg(args, "root", "path", "cwd")
 		if rawRoot == "" {
 			rawRoot = "."
+			key = "root"
+		} else if key == "cwd" {
 			key = "root"
 		}
 		args[key] = resolveLocalPath(defaultDir, rawRoot)
@@ -196,20 +197,19 @@ func resolveLocalPath(baseDir, raw string) string {
 func localBashTool(defaultDir string) models.Tool {
 	return models.Tool{
 		Name:        "bash",
-		Description: "Run a shell command in cwd (default: configured default_dir; supports ~/ expansion; default timeout 30s, max 60s). Returns JSON {stdout, stderr, exit_code}.",
+		Description: "Run a shell command in cwd (default: configured default_dir; supports ~/ expansion; default timeout 16s, max 60s; desktop MCP clients often cancel around 20s, so prefer targeted test filters or redirect long builds to a log file). Returns JSON {stdout, stderr, exit_code}.",
 		Groups:      []string{"ops"},
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
 				"command": map[string]any{"type": "string", "description": "Shell command to execute"},
 				"cwd":     map[string]any{"type": "string", "description": "Working directory (absolute, ~/, or relative to default_dir)"},
-				"timeout": map[string]any{"type": "number", "description": "Timeout in seconds (default 30, max 60)"},
+				"timeout": map[string]any{"type": "number", "description": "Timeout in seconds (default 16, max 60)"},
 			},
 			"required": []any{"command"},
 		},
 		Handler: func(ctx context.Context, call models.ToolCall) (models.ToolResult, error) {
-			cmdStr, _ := call.Arguments["command"].(string)
-			cmdStr = strings.TrimSpace(cmdStr)
+			cmdStr, _ := firstStringArg(call.Arguments, "command", "CommandLine")
 			if cmdStr == "" {
 				return failedToolResult(call, "command is required"), nil
 			}
@@ -219,68 +219,6 @@ func localBashTool(defaultDir string) models.Tool {
 				dir = resolveLocalPath(defaultDir, rawCWD)
 			}
 			return execBashCall(ctx, call, dir, cmdStr), nil
-		},
-	}
-}
-
-func localGitStatusDiffTool(defaultDir string) models.Tool {
-	return models.Tool{
-		Name:         "git_status_diff",
-		Description:  "Inspect git branch, working tree status, and unified diff (--no-ext-diff) in cwd.",
-		Groups:       []string{"git"},
-		ParallelSafe: true,
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"cwd":    map[string]any{"type": "string", "description": "Git repository directory (absolute, ~/, or relative to default_dir)"},
-				"staged": map[string]any{"type": "boolean", "description": "Show staged diff (--cached) instead of unstaged diff"},
-				"base":   map[string]any{"type": "string", "description": "Optional base ref to compare against (e.g. 'main'); shows diff stat + patch against base...HEAD"},
-				"path":   map[string]any{"type": "string", "description": "Optional file/directory path to scope the diff"},
-			},
-		},
-		Handler: func(ctx context.Context, call models.ToolCall) (models.ToolResult, error) {
-			dir := defaultDir
-			if rawCWD, _ := call.Arguments["cwd"].(string); strings.TrimSpace(rawCWD) != "" {
-				dir = resolveLocalPath(defaultDir, rawCWD)
-			}
-
-			statusOut, err := runCmdInDir(ctx, dir, 15*time.Second, "git", "status", "--short", "--branch")
-			if err != nil {
-				return failedToolResult(call, err.Error()), nil
-			}
-
-			diffArgs := []string{"diff", "--no-ext-diff"}
-			staged, _ := call.Arguments["staged"].(bool)
-			base, _ := call.Arguments["base"].(string)
-			base = strings.TrimSpace(base)
-			if base != "" {
-				if strings.HasPrefix(base, "-") {
-					return failedToolResult(call, "invalid base ref"), nil
-				}
-				diffArgs = append(diffArgs, base+"...HEAD")
-			} else if staged {
-				diffArgs = append(diffArgs, "--cached")
-			}
-
-			if rawPath, _ := call.Arguments["path"].(string); strings.TrimSpace(rawPath) != "" {
-				diffArgs = append(diffArgs, "--", config.ExpandHome(strings.TrimSpace(rawPath)))
-			}
-
-			diffOut, err := runCmdInDir(ctx, dir, 20*time.Second, "git", diffArgs...)
-			if err != nil {
-				return failedToolResult(call, err.Error()), nil
-			}
-
-			var b strings.Builder
-			b.WriteString("## git status\n")
-			b.WriteString(strings.TrimSpace(statusOut))
-			b.WriteString("\n\n## git diff\n")
-			if strings.TrimSpace(diffOut) == "" {
-				b.WriteString("(no diff)\n")
-			} else {
-				b.WriteString(diffOut)
-			}
-			return models.ToolResult{CallID: call.ID, ToolName: call.Name, Content: b.String()}, nil
 		},
 	}
 }
