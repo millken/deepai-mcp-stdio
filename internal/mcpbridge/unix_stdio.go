@@ -476,35 +476,6 @@ func extractInitializeClientName(frame []byte) string {
 	return strings.TrimSpace(env.Params.ClientInfo.Name)
 }
 
-func extractSSEDataPayloads(raw []byte) [][]byte {
-	var (
-		out [][]byte
-		cur [][]byte
-	)
-	flush := func() {
-		if len(cur) == 0 {
-			return
-		}
-		joined := bytes.TrimSpace(bytes.Join(cur, []byte("\n")))
-		if len(joined) > 0 {
-			out = append(out, joined)
-		}
-		cur = cur[:0]
-	}
-	for line := range bytes.SplitSeq(raw, []byte("\n")) {
-		line = bytes.TrimRight(line, "\r")
-		if len(bytes.TrimSpace(line)) == 0 {
-			flush()
-			continue
-		}
-		if after, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			cur = append(cur, bytes.TrimPrefix(after, []byte(" ")))
-		}
-	}
-	flush()
-	return out
-}
-
 func extractRequestID(frame []byte) (json.RawMessage, bool) {
 	var env struct {
 		ID     json.RawMessage `json:"id"`

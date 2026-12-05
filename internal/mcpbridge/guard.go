@@ -126,33 +126,81 @@ func fitBashResult(res *models.ToolResult, maxOutBytes int) {
 		budget = maxOutBytes
 	}
 
-	for range 4 {
-		so, se := stdout, stderr
-		if len(so)+len(se) > budget {
-			so = truncateHeadTail(so, budget)
-			se = truncateHeadTail(se, max(0, budget-len(so)))
+	if hasOut || hasErr {
+		for range 4 {
+			so, se := stdout, stderr
+			if len(so)+len(se) > budget {
+				so = truncateHeadTail(so, budget)
+				se = truncateHeadTail(se, max(0, budget-len(so)))
+			}
+			if hasOut {
+				res.Data["stdout"] = so
+			}
+			if hasErr {
+				res.Data["stderr"] = se
+			}
+			raw, err := json.Marshal(res.Data)
+			if err != nil {
+				break
+			}
+			res.Content = string(raw)
+			if maxOutBytes <= 0 || len(raw) <= maxOutBytes || budget == 0 {
+				break
+			}
+			excess := len(raw) - maxOutBytes
+			budget = max(0, min(len(so)+len(se), budget)-excess-64)
 		}
-		if hasOut {
-			res.Data["stdout"] = so
-		}
-		if hasErr {
-			res.Data["stderr"] = se
-		}
-		raw, err := json.Marshal(res.Data)
-		if err != nil {
-			break
-		}
+	} else if raw, err := json.Marshal(res.Data); err == nil {
 		res.Content = string(raw)
-		if maxOutBytes <= 0 || len(raw) <= maxOutBytes || budget == 0 {
-			break
+	}
+
+	// Trim task list items when action="list" exceeds maxOutBytes (keep newest tasks).
+	if maxOutBytes > 0 && len(res.Content) > maxOutBytes {
+		if _, hasTasks := res.Data["tasks"]; hasTasks {
+			fitBashTaskList(res, maxOutBytes)
 		}
-		excess := len(raw) - maxOutBytes
-		budget = max(0, min(len(so)+len(se), budget)-excess-64)
+	}
+
+	// If metadata still exceeds maxOutBytes (e.g. tiny max_output_bytes), drop optional hint
+	// and enforce a hard cap with truncation marker.
+	if maxOutBytes > 0 && len(res.Content) > maxOutBytes {
+		if _, hasHint := res.Data["hint"]; hasHint {
+			delete(res.Data, "hint")
+			if raw, err := json.Marshal(res.Data); err == nil {
+				res.Content = string(raw)
+			}
+		}
+	}
+	if maxOutBytes > 0 && len(res.Content) > maxOutBytes {
+		res.Content = truncateHeadTail(res.Content, maxOutBytes)
 	}
 
 	const timeoutMarker = " (partial output in stdout/stderr): "
 	if idx := strings.Index(res.Error, timeoutMarker); idx > 0 {
 		res.Error = res.Error[:idx+len(timeoutMarker)] + res.Content
+	}
+}
+
+func fitBashTaskList(res *models.ToolResult, maxOutBytes int) {
+	// Normalize tasks slice (may be []map[string]any or []any depending on whether scrubber ran).
+	rawTasks, err := json.Marshal(res.Data["tasks"])
+	if err != nil {
+		return
+	}
+	var items []any
+	if err := json.Unmarshal(rawTasks, &items); err != nil {
+		return
+	}
+	for len(items) > 0 && len(res.Content) > maxOutBytes {
+		items = items[1:]
+		res.Data["tasks"] = items
+		res.Data["truncated"] = true
+		res.Data["note"] = "tasks capped to fit max_output_bytes"
+		raw, merr := json.Marshal(res.Data)
+		if merr != nil {
+			return
+		}
+		res.Content = string(raw)
 	}
 }
 

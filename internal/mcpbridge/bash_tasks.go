@@ -302,6 +302,33 @@ func (m *bashTaskManager) waitProcess(runCtx context.Context, task *bashTask) {
 	}
 }
 
+func (m *bashTaskManager) terminate(task *bashTask, wait bool) {
+	if task == nil {
+		return
+	}
+	task.mu.Lock()
+	running := task.status == taskStatusRunning
+	pid := task.pid
+	if running {
+		task.killed = true
+	}
+	task.mu.Unlock()
+
+	if !running {
+		return
+	}
+	if pid > 0 {
+		_ = syscall.Kill(-pid, syscall.SIGKILL)
+	}
+	task.cancel()
+	if wait {
+		select {
+		case <-task.done:
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
 func (m *bashTaskManager) promote(task *bashTask) error {
 	task.mu.Lock()
 	if task.promoted {
@@ -310,12 +337,14 @@ func (m *bashTaskManager) promote(task *bashTask) error {
 	}
 	if err := os.MkdirAll(m.cfg.TaskLogDir, 0o700); err != nil {
 		task.mu.Unlock()
+		m.terminate(task, true)
 		return fmt.Errorf("create task log dir: %w", err)
 	}
 	logPath := filepath.Join(m.cfg.TaskLogDir, task.id+".log")
 	f, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		task.mu.Unlock()
+		m.terminate(task, true)
 		return fmt.Errorf("create task log file: %w", err)
 	}
 	existingOut := task.stdout.String()
@@ -338,13 +367,18 @@ func (m *bashTaskManager) promote(task *bashTask) error {
 	task.mu.Unlock()
 
 	m.mu.Lock()
-	if !m.closed {
+	closed := m.closed
+	if !closed {
 		if _, exists := m.tasks[task.id]; !exists {
 			m.tasks[task.id] = task
 			m.order = append(m.order, task.id)
 		}
 	}
 	m.mu.Unlock()
+	if closed {
+		m.terminate(task, true)
+		return errors.New("bash task manager is closed")
+	}
 	m.pruneCompleted()
 	return nil
 }
@@ -381,21 +415,8 @@ func (m *bashTaskManager) kill(id string) (bashTaskSnapshot, error) {
 	if !ok {
 		return bashTaskSnapshot{}, fmt.Errorf("unknown task_id %q", id)
 	}
+	m.terminate(task, true)
 	task.mu.Lock()
-	if task.status == taskStatusRunning {
-		task.killed = true
-		pid := task.pid
-		task.mu.Unlock()
-		if pid > 0 {
-			_ = syscall.Kill(-pid, syscall.SIGKILL)
-		}
-		task.cancel()
-		select {
-		case <-task.done:
-		case <-time.After(2 * time.Second):
-		}
-		task.mu.Lock()
-	}
 	snap := task.snapshotLocked()
 	task.mu.Unlock()
 	return snap, nil
@@ -448,18 +469,7 @@ func (m *bashTaskManager) Close() {
 	m.mu.Unlock()
 
 	for _, t := range running {
-		t.mu.Lock()
-		if t.status == taskStatusRunning {
-			t.killed = true
-			pid := t.pid
-			t.mu.Unlock()
-			if pid > 0 {
-				_ = syscall.Kill(-pid, syscall.SIGKILL)
-			}
-			t.cancel()
-		} else {
-			t.mu.Unlock()
-		}
+		m.terminate(t, false)
 	}
 }
 
@@ -629,7 +639,7 @@ func taskListPayload(snaps []bashTaskSnapshot) map[string]any {
 			"elapsed":     elapsed.String(),
 			"elapsed_sec": int(elapsed.Seconds()),
 			"started_at":  sn.StartedAt.Format(time.RFC3339),
-			"command":     sn.Command,
+			"command":     compactCommand(sn.Command, 200),
 			"cwd":         sn.Dir,
 			"log_path":    sn.LogPath,
 		}
@@ -680,7 +690,7 @@ func formatTaskResult(call models.ToolCall, snap bashTaskSnapshot, hasOffset boo
 		"elapsed":     elapsed.String(),
 		"elapsed_sec": int(elapsed.Seconds()),
 		"started_at":  snap.StartedAt.Format(time.RFC3339),
-		"command":     snap.Command,
+		"command":     compactCommand(snap.Command, 200),
 		"cwd":         snap.Dir,
 		"log_path":    snap.LogPath,
 	}

@@ -7,7 +7,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -252,5 +254,98 @@ func TestUnixStdioStreamsProgressNotificationsAndTasksEndpoint(t *testing.T) {
 	logBytes, err := os.ReadFile(logPath)
 	if err != nil || !strings.Contains(string(logBytes), `"client":"test-ide"`) {
 		t.Fatalf("expected client='test-ide' in tool call log, err=%v log=%s", err, string(logBytes))
+	}
+}
+
+func TestBashListAndStatusRespectMaxOutBytes(t *testing.T) {
+	dir := t.TempDir()
+	sess := NewLocalSession(LocalConfig{
+		DefaultDir:  dir,
+		MaxOutBytes: 300,
+		Bash: BashTaskConfig{
+			DefaultTimeout: 80 * time.Millisecond,
+			MaxTimeout:     5 * time.Second,
+			TaskLogDir:     filepath.Join(dir, "tasks"),
+		},
+	})
+	t.Cleanup(sess.Close)
+
+	longArg := strings.Repeat("x", 2000)
+	res, err := sess.Execute(context.Background(), "bash", map[string]any{
+		"command": "echo " + longArg + "; sleep 0.25",
+	}, false, 128000)
+	if err != nil {
+		t.Fatalf("bash start failed: %v", err)
+	}
+	if len(res.Content) > 300 {
+		t.Fatalf("promoted bash output exceeded MaxOutBytes (300): len=%d content=%s", len(res.Content), res.Content)
+	}
+
+	snaps := sess.TaskSnapshots()
+	if len(snaps) != 1 {
+		t.Fatalf("expected 1 tracked task, got %d", len(snaps))
+	}
+	taskID := snaps[0].ID
+
+	listRes, err := sess.Execute(context.Background(), "bash", map[string]any{"action": "list"}, false, 128000)
+	if err != nil {
+		t.Fatalf("bash list failed: %v", err)
+	}
+	if len(listRes.Content) > 300 {
+		t.Fatalf("bash list exceeded MaxOutBytes (300): len=%d content=%s", len(listRes.Content), listRes.Content)
+	}
+	if !strings.Contains(listRes.Content, "truncated") {
+		t.Fatalf("expected truncation indicator in capped list output: %s", listRes.Content)
+	}
+
+	statusRes, err := sess.Execute(context.Background(), "bash", map[string]any{
+		"task_id": taskID,
+		"action":  "status",
+	}, false, 128000)
+	if err != nil {
+		t.Fatalf("bash status failed: %v", err)
+	}
+	if len(statusRes.Content) > 300 {
+		t.Fatalf("bash status exceeded MaxOutBytes (300): len=%d content=%s", len(statusRes.Content), statusRes.Content)
+	}
+	if !strings.Contains(statusRes.Content, "truncated") {
+		t.Fatalf("expected truncation indicator in capped status output: %s", statusRes.Content)
+	}
+}
+
+func TestBashPromoteFailureTerminatesProcess(t *testing.T) {
+	dir := t.TempDir()
+	blockerFile := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blockerFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pidFile := filepath.Join(dir, "child.pid")
+
+	sess := NewLocalSession(LocalConfig{
+		DefaultDir: dir,
+		Bash: BashTaskConfig{
+			DefaultTimeout: 120 * time.Millisecond,
+			MaxTimeout:     5 * time.Second,
+			TaskLogDir:     blockerFile, // MkdirAll will fail because this is a regular file
+		},
+	})
+	t.Cleanup(sess.Close)
+
+	res, err := sess.Execute(context.Background(), "bash", map[string]any{
+		"command": "echo $$ > " + pidFile + "; sleep 30",
+	}, false, 128000)
+	if err == nil && res.Status != models.CallStatusFailed {
+		t.Fatalf("expected promote failure when TaskLogDir is a file, got: %+v", res)
+	}
+
+	// Verify the spawned process was terminated and did not leak as an orphan.
+	pidRaw, rerr := os.ReadFile(pidFile)
+	if rerr == nil {
+		if pid, perr := strconv.Atoi(strings.TrimSpace(string(pidRaw))); perr == nil && pid > 0 {
+			if killErr := syscall.Kill(pid, 0); killErr == nil {
+				_ = syscall.Kill(-pid, syscall.SIGKILL)
+				t.Fatalf("process %d leaked after promote() failure", pid)
+			}
+		}
 	}
 }
