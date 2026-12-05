@@ -1,10 +1,10 @@
 {
   "mcpServers": {
     "local": {
-      "command": "/Users/millken/.local/bin/deepai-mcp-stdio",
+      "command": "/bin/sh",
       "args": [
-        "--connect",
-        "/Users/millken/.local/state/deepai/mcp.sock"
+        "-c",
+        "exec \"$HOME/.local/bin/deepai-mcp-stdio\" --connect \"$HOME/.local/state/deepai/mcp.sock\""
       ]
     }
   }
