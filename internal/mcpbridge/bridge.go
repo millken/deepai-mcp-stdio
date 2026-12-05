@@ -73,7 +73,7 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 		"Pass regular absolute paths (or ~/ / relative paths to default_dir) directly. " +
 		"Maintains ReadTracker edit safety and secret scrubbing. " +
 		"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file. " +
-		"Keep each MCP call under ~15s: run slow builds/tests via standalone bash (with test filters or background log redirection) instead of inside run_code."
+		"For long-running builds/tests, use standalone bash (commands exceeding wait timeout auto-promote to background with task_id + log_path; manage via bash task_id + action=wait|status|kill)."
 	if cfg.ReadOnly {
 		instructions = "Preferred read-only code analysis toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
 			"Pass regular paths directly; all tools (including run_code) are strictly read-only. " +
@@ -100,7 +100,7 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 		rcTool.ParallelSafe = true
 		rcTool.Description += " (Read-only mode: only read_file, glob, grep, code_map are available inside tools.*.)"
 	} else {
-		rcTool.Description += " Avoid putting slow builds/tests (>15s) inside run_code; run them via standalone bash instead."
+		rcTool.Description += " Run slow builds/tests via standalone bash (which supports background tasks and progress streaming) instead of blocking inside run_code."
 	}
 	registerBridgedTool(s, rcTool, cfg)
 	return s
@@ -115,6 +115,9 @@ func NewStreamableHandler(cfg EndpointConfig) http.Handler {
 func ServeStdio(ctx context.Context, cfg EndpointConfig) error {
 	if cfg.DefaultSub == "" {
 		cfg.DefaultSub = "local"
+	}
+	if cfg.Local != nil {
+		defer cfg.Local.Close()
 	}
 	stdio := server.NewStdioServer(NewMCPServer(cfg))
 	return stdio.Listen(ctx, os.Stdin, os.Stdout)
@@ -146,11 +149,12 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, cfg EndpointConfig)
 		start := time.Now()
 		args := normalizeToolArgs(toolName, req.GetArguments())
 		sub := ""
+		clientName := clientNameFromContext(ctx)
 
 		var outBytes int
 		var errMsg string
 		defer func() {
-			logToolCall(cfg.ToolLogger, sub, toolName, cfg.ReadOnly, args, time.Since(start), outBytes, errMsg)
+			logToolCall(cfg.ToolLogger, sub, clientName, toolName, cfg.ReadOnly, args, time.Since(start), outBytes, errMsg)
 		}()
 
 		if principal, ok := oauth.PrincipalFromContext(ctx); ok {
@@ -160,6 +164,23 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, cfg EndpointConfig)
 		} else {
 			errMsg = "unauthorized: missing principal"
 			return mcp.NewToolResultError(errMsg), nil
+		}
+
+		if req.Params.Meta != nil && req.Params.Meta.ProgressToken != nil {
+			token := req.Params.Meta.ProgressToken
+			ctx = withProgressReporter(ctx, func(progress, total float64, message string) {
+				params := map[string]any{
+					"progressToken": token,
+					"progress":      progress,
+				}
+				if total > 0 {
+					params["total"] = total
+				}
+				if message != "" {
+					params["message"] = message
+				}
+				_ = s.SendNotificationToClient(ctx, "notifications/progress", params)
+			})
 		}
 
 		res, execErr := cfg.Local.Execute(ctx, toolName, args, cfg.ReadOnly, cfg.ContextWindow)
@@ -183,7 +204,7 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, cfg EndpointConfig)
 	})
 }
 
-func logToolCall(logger *slog.Logger, sub, tool string, readOnly bool, args map[string]any, dur time.Duration, outBytes int, errMsg string) {
+func logToolCall(logger *slog.Logger, sub, clientName, tool string, readOnly bool, args map[string]any, dur time.Duration, outBytes int, errMsg string) {
 	if logger == nil {
 		return
 	}
@@ -191,15 +212,18 @@ func logToolCall(logger *slog.Logger, sub, tool string, readOnly bool, args map[
 	if errMsg != "" {
 		status = "error"
 	}
-	attrs := []any{
-		"tool", tool,
-		"sub", sub,
+	attrs := make([]any, 0, 18)
+	attrs = append(attrs, "tool", tool, "sub", sub)
+	if clientName != "" {
+		attrs = append(attrs, "client", clientName)
+	}
+	attrs = append(attrs,
 		"readonly", readOnly,
 		"status", status,
 		"duration_ms", dur.Milliseconds(),
 		"output_bytes", outBytes,
 		"args", summarizeArgs(args),
-	}
+	)
 	if errMsg != "" {
 		if len(errMsg) > maxLoggedArgLen {
 			errMsg = errMsg[:maxLoggedArgLen] + "..."

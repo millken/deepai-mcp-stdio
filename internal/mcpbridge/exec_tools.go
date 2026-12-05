@@ -2,8 +2,6 @@ package mcpbridge
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -14,61 +12,13 @@ import (
 	"unicode/utf8"
 
 	"github.com/millken/deepai/pkg/models"
-	"github.com/millken/deepai/pkg/tools"
 )
 
 const (
-	// Below ~20s desktop MCP client cutoff so timed-out commands return partial stdout/stderr instead of being cancelled.
-	defaultBashTimeout = 16 * time.Second
-	maxBashTimeout     = 60 * time.Second
-	bashOutputCap      = 50 * 1024
-	maxCaptureHead     = 3 << 20
-	maxCaptureTail     = 1 << 20
+	bashOutputCap  = 50 * 1024
+	maxCaptureHead = 3 << 20
+	maxCaptureTail = 1 << 20
 )
-
-func execBashCall(ctx context.Context, call models.ToolCall, dir, cmdStr string) models.ToolResult {
-	timeout := defaultBashTimeout
-	if t, ok := call.Arguments["timeout"].(float64); ok && t > 0 {
-		timeout = min(time.Duration(t)*time.Second, maxBashTimeout)
-	}
-
-	stdout, stderr, exitCode, timedOut, err := runShellInDir(ctx, dir, cmdStr, timeout)
-	if err != nil {
-		return failedToolResult(call, err.Error())
-	}
-
-	if likelyGitRewrite(cmdStr) {
-		if rt := tools.ReadTrackerFromContext(ctx); rt != nil {
-			rt.NoteGitRewrite()
-		}
-	}
-
-	if len(stdout)+len(stderr) > bashOutputCap {
-		stdout = truncateHeadTail(stdout, bashOutputCap)
-		stderr = truncateHeadTail(stderr, max(0, bashOutputCap-len(stdout)))
-	}
-
-	payload := map[string]any{
-		"stdout":    stdout,
-		"stderr":    stderr,
-		"exit_code": exitCode,
-	}
-	if timedOut {
-		payload["timed_out"] = true
-	}
-	raw, _ := json.Marshal(payload)
-	res := models.ToolResult{
-		CallID:   call.ID,
-		ToolName: call.Name,
-		Content:  string(raw),
-		Data:     payload,
-	}
-	if timedOut {
-		res.Status = models.CallStatusFailed
-		res.Error = fmt.Sprintf("command timed out after %s (partial output in stdout/stderr): %s", timeout, string(raw))
-	}
-	return res
-}
 
 var blockedBashPatterns = []struct {
 	re     *regexp.Regexp
@@ -221,46 +171,6 @@ func runCmdInDir(ctx context.Context, dir string, timeout time.Duration, name st
 		return "", fmt.Errorf("%s %s failed: %w\n%s", name, strings.Join(args, " "), err, strings.TrimSpace(out.String()))
 	}
 	return out.String(), nil
-}
-
-func runShellInDir(ctx context.Context, dir, script string, timeout time.Duration) (stdout, stderr string, exitCode int, timedOut bool, err error) {
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, "sh", "-c", script)
-	cmd.Dir = dir
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	cmd.Cancel = func() error {
-		if cmd.Process != nil {
-			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-		}
-		return os.ErrProcessDone
-	}
-	cmd.WaitDelay = 250 * time.Millisecond
-
-	var outBuf, errBuf boundedBuffer
-	cmd.Stdout = &outBuf
-	cmd.Stderr = &errBuf
-
-	if startErr := cmd.Start(); startErr != nil {
-		return "", "", -1, false, startErr
-	}
-	waitErr := cmd.Wait()
-	if cmd.Process != nil {
-		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-	}
-
-	exitCode = -1
-	if cmd.ProcessState != nil {
-		exitCode = cmd.ProcessState.ExitCode()
-	} else if waitErr != nil {
-		var exitErr *exec.ExitError
-		if errors.As(waitErr, &exitErr) {
-			exitCode = exitErr.ExitCode()
-		}
-	}
-	timedOut = errors.Is(runCtx.Err(), context.DeadlineExceeded)
-	return outBuf.String(), errBuf.String(), exitCode, timedOut, nil
 }
 
 type boundedBuffer struct {

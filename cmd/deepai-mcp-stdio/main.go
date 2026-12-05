@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/millken/deepai-mcp-stdio/internal/config"
 	"github.com/millken/deepai-mcp-stdio/internal/mcpbridge"
@@ -21,17 +23,23 @@ func main() {
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, nil)))
 
 	var (
-		cfgPath     string
-		defaultDir  string
-		listenUnix  string
-		connectSock string
-		readOnly    bool
-		trustLocal  bool
+		cfgPath        string
+		defaultDir     string
+		listenUnix     string
+		connectSock    string
+		bashTimeout    time.Duration
+		bashMaxTimeout time.Duration
+		showTasks      bool
+		readOnly       bool
+		trustLocal     bool
 	)
-	flag.StringVar(&cfgPath, "config", "", "optional YAML config file (reuses default_dir, trust_local, log.tool_calls_file & scrub_secret_envs)")
+	flag.StringVar(&cfgPath, "config", "", "optional YAML config file (reuses default_dir, trust_local, bash.*, log.tool_calls_file & scrub_secret_envs)")
 	flag.StringVar(&defaultDir, "dir", "", "default working directory for relative paths and command cwd (supports ~/; defaults to cwd)")
 	flag.StringVar(&listenUnix, "listen-unix", "", "run as a resident local daemon listening on this Unix socket path")
 	flag.StringVar(&connectSock, "connect", "", "stateless stdio proxy connecting to a running --listen-unix daemon socket")
+	flag.BoolVar(&showTasks, "tasks", false, "print running and recent background bash tasks from the daemon socket (defaults to ~/.local/state/deepai/mcp.sock or --connect path)")
+	flag.DurationVar(&bashTimeout, "bash-timeout", 0, "default wait timeout before bash auto-promotes to background (e.g. 16s or 30s; in --connect mode overrides per-client)")
+	flag.DurationVar(&bashMaxTimeout, "bash-max-timeout", 0, "max wait timeout for bash calls (e.g. 60s or 300s; in --connect mode overrides per-client)")
 	flag.BoolVar(&readOnly, "readonly", false, "expose only read-only tools (read_file/glob/grep/code_map + readonly run_code)")
 	flag.BoolVar(&trustLocal, "trust-local", false, "set readOnlyHint=true and destructiveHint=false on bridged tools to reduce client confirmation prompts")
 	flag.Parse()
@@ -46,15 +54,33 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if showTasks {
+		sock := connectSock
+		if sock == "" {
+			sock = config.ExpandHome("~/.local/state/deepai/mcp.sock")
+		}
+		out, err := mcpbridge.QueryUnixTasks(ctx, sock, false)
+		if err != nil {
+			slog.Error("query tasks failed", "err", err)
+			os.Exit(1)
+		}
+		fmt.Print(out)
+		return
+	}
+
 	if connectSock != "" {
-		if err := mcpbridge.ConnectUnixStdio(ctx, connectSock, os.Stdin, os.Stdout); err != nil && !errors.Is(err, context.Canceled) {
+		opts := mcpbridge.ConnectOptions{
+			BashTimeout:    bashTimeout,
+			BashMaxTimeout: bashMaxTimeout,
+		}
+		if err := mcpbridge.ConnectUnixStdioWithOptions(ctx, connectSock, os.Stdin, os.Stdout, opts); err != nil && !errors.Is(err, context.Canceled) {
 			slog.Error("stdio proxy exited with error", "err", err)
 			os.Exit(1)
 		}
 		return
 	}
 
-	localCfg, ctxWindow, cfgTrustLocal, toolLogFile, err := buildLocalConfig(cfgPath, defaultDir)
+	localCfg, ctxWindow, cfgTrustLocal, toolLogFile, err := buildLocalConfig(cfgPath, defaultDir, bashTimeout, bashMaxTimeout)
 	if err != nil {
 		slog.Error("invalid configuration", "err", err)
 		os.Exit(1)
@@ -100,7 +126,7 @@ func main() {
 	}
 }
 
-func buildLocalConfig(cfgPath, dirFlag string) (mcpbridge.LocalConfig, int, bool, string, error) {
+func buildLocalConfig(cfgPath, dirFlag string, bashTimeout, bashMaxTimeout time.Duration) (mcpbridge.LocalConfig, int, bool, string, error) {
 	dirFlag = config.ExpandHome(strings.TrimSpace(dirFlag))
 	if cfgPath != "" {
 		cfg, err := config.LoadForStdio(config.ExpandHome(cfgPath))
@@ -111,16 +137,34 @@ func buildLocalConfig(cfgPath, dirFlag string) (mcpbridge.LocalConfig, int, bool
 		if dirFlag != "" {
 			dir = dirFlag
 		}
+		bashCfg := mcpbridge.BashTaskConfig{
+			DefaultTimeout: cfg.Bash.DefaultTimeout,
+			MaxTimeout:     cfg.Bash.MaxTimeout,
+			MaxTaskRuntime: cfg.Bash.MaxTaskRuntime,
+			TaskLogDir:     cfg.Bash.TaskLogDir,
+		}
+		if bashTimeout > 0 {
+			bashCfg.DefaultTimeout = bashTimeout
+		}
+		if bashMaxTimeout > 0 {
+			bashCfg.MaxTimeout = bashMaxTimeout
+		}
 		return mcpbridge.LocalConfig{
 			DefaultDir:  dir,
 			MaxOutBytes: cfg.Server.MaxOutputBytes,
 			Scrubber:    mcpbridge.NewScrubber(cfg.ScrubSecretEnvs),
+			Bash:        bashCfg,
 		}, cfg.Server.ContextWindow, cfg.TrustLocal, cfg.Log.ToolCallsFile, nil
 	}
 
+	bashCfg := mcpbridge.BashTaskConfig{
+		DefaultTimeout: bashTimeout,
+		MaxTimeout:     bashMaxTimeout,
+	}
 	return mcpbridge.LocalConfig{
 		DefaultDir:  dirFlag,
 		MaxOutBytes: 50 * 1024,
 		Scrubber:    mcpbridge.NewScrubber([]string{"GH_TOKEN"}),
+		Bash:        bashCfg,
 	}, 128000, false, "", nil
 }

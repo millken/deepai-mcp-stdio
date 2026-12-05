@@ -118,8 +118,8 @@ func scrubJSONValue(s *Scrubber, v any) any {
 }
 
 func fitBashResult(res *models.ToolResult, maxOutBytes int) {
-	stdout, _ := res.Data["stdout"].(string)
-	stderr, _ := res.Data["stderr"].(string)
+	stdout, hasOut := res.Data["stdout"].(string)
+	stderr, hasErr := res.Data["stderr"].(string)
 
 	budget := bashOutputCap
 	if maxOutBytes > 0 && maxOutBytes < budget {
@@ -132,8 +132,12 @@ func fitBashResult(res *models.ToolResult, maxOutBytes int) {
 			so = truncateHeadTail(so, budget)
 			se = truncateHeadTail(se, max(0, budget-len(so)))
 		}
-		res.Data["stdout"] = so
-		res.Data["stderr"] = se
+		if hasOut {
+			res.Data["stdout"] = so
+		}
+		if hasErr {
+			res.Data["stderr"] = se
+		}
 		raw, err := json.Marshal(res.Data)
 		if err != nil {
 			break
