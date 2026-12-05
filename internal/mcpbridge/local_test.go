@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/millken/deepai-gemini-app/internal/config"
+	"github.com/millken/deepai-mcp-stdio/internal/config"
 	"github.com/millken/deepai/pkg/tools"
 )
 

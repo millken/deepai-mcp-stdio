@@ -10,8 +10,8 @@ import (
 	"strings"
 	"syscall"
 
-	"github.com/millken/deepai-gemini-app/internal/config"
-	"github.com/millken/deepai-gemini-app/internal/mcpbridge"
+	"github.com/millken/deepai-mcp-stdio/internal/config"
+	"github.com/millken/deepai-mcp-stdio/internal/mcpbridge"
 )
 
 const version = "0.1.0"

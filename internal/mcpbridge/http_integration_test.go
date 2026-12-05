@@ -18,7 +18,7 @@ import (
 
 	_ "modernc.org/sqlite"
 
-	"github.com/millken/deepai-gemini-app/internal/oauth"
+	"github.com/millken/deepai-mcp-stdio/internal/oauth"
 )
 
 func TestHTTPStreamableMCPAndOAuthEndToEnd(t *testing.T) {

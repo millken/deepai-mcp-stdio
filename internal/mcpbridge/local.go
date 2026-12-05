@@ -10,7 +10,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/millken/deepai-gemini-app/internal/config"
+	"github.com/millken/deepai-mcp-stdio/internal/config"
 	"github.com/millken/deepai/pkg/models"
 	"github.com/millken/deepai/pkg/runcode"
 	"github.com/millken/deepai/pkg/tools"

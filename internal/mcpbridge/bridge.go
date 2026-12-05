@@ -16,7 +16,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 
-	"github.com/millken/deepai-gemini-app/internal/oauth"
+	"github.com/millken/deepai-mcp-stdio/internal/oauth"
 	"github.com/millken/deepai/pkg/models"
 	"github.com/millken/deepai/pkg/runcode"
 	"github.com/millken/deepai/pkg/tools/builtin"

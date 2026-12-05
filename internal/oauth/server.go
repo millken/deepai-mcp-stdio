@@ -603,7 +603,7 @@ var authorizeTemplate = template.Must(template.New("authorize").Parse(`<!DOCTYPE
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Authorize deepai-gemini-app</title>
+<title>Authorize deepai-mcp-stdio</title>
 <style>
   body { font-family: system-ui, sans-serif; max-width: 420px; margin: 48px auto; padding: 0 16px; color: #111; }
   .card { border: 1px solid #ddd; border-radius: 12px; padding: 24px; }

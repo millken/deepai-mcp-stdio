@@ -1,4 +1,4 @@
-# deepai-gemini-app
+# deepai-mcp-stdio
 
 将 [`deepai`](https://github.com/millken/deepai) 的代码阅读、编辑、`run_code` 批量脚本与 Shell 执行能力，通过 **MCP (Model Context Protocol)** 暴露给 **Gemini Connected Apps**（远程 Streamable HTTP + OAuth 2.1）以及本地桌面/CLI MCP 客户端（Stdio）。
 

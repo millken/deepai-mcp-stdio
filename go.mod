@@ -1,4 +1,4 @@
-module github.com/millken/deepai-gemini-app
+module github.com/millken/deepai-mcp-stdio
 
 go 1.26.1
 
