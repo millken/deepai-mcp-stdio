@@ -1,4 +1,4 @@
-.PHONY: build build-stdio build-linux build-stdio-linux install install-stdio install-daemon restart-daemon uninstall-daemon run test vet fmt lint clean
+.PHONY: build build-stdio build-linux build-stdio-linux install install-stdio install-daemon restart-daemon uninstall-daemon tasks run test vet fmt lint clean
 
 HOST_OS := $(shell go env GOOS)
 HOST_ARCH := $(shell go env GOARCH)
@@ -150,6 +150,9 @@ install-daemon restart-daemon uninstall-daemon:
 	@echo "Daemon targets are only supported on macOS (launchd) and Linux (systemd --user); got $(HOST_OS)" >&2
 	@exit 1
 endif
+
+tasks:
+	@$(HOME)/.local/bin/$(STDIO_BINARY) --connect "$(DAEMON_SOCK)" --tasks
 
 run:
 	go run ./cmd/$(BINARY) serve --config $(CONFIG)

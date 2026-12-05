@@ -2,6 +2,7 @@ package mcpbridge
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"maps"
 	"os"
@@ -22,10 +23,11 @@ type LocalConfig struct {
 	MaxOutBytes int
 	Scrubber    *Scrubber
 	GuardBash   bool
+	Bash        BashTaskConfig
 }
 
 // LocalSession executes bridged tools directly against filesystem paths
-// with per-repository ReadTracker isolation and secret scrubbing.
+// with per-repository ReadTracker isolation, async bash tasks, and secret scrubbing.
 type LocalSession struct {
 	defaultDir   string
 	trackerMu    sync.Mutex
@@ -35,6 +37,7 @@ type LocalSession struct {
 	scrubber     *Scrubber
 	maxOutBytes  int
 	guardBash    bool
+	tasks        *bashTaskManager
 }
 
 func NewLocalSession(cfg LocalConfig) *LocalSession {
@@ -58,6 +61,7 @@ func NewLocalSession(cfg LocalConfig) *LocalSession {
 		scrubber:     cfg.Scrubber,
 		maxOutBytes:  cfg.MaxOutBytes,
 		guardBash:    cfg.GuardBash,
+		tasks:        newBashTaskManager(cfg.Bash),
 	}
 	s.readOnlyReg = s.buildRegistry(true)
 	s.fullReg = s.buildRegistry(false)
@@ -109,11 +113,24 @@ func (s *LocalSession) DefaultDir() string {
 	return s.defaultDir
 }
 
+func (s *LocalSession) Close() {
+	if s != nil && s.tasks != nil {
+		s.tasks.Close()
+	}
+}
+
+func (s *LocalSession) TaskSnapshots() []bashTaskSnapshot {
+	if s == nil || s.tasks == nil {
+		return nil
+	}
+	return s.tasks.list()
+}
+
 // LocalCatalogTools returns tool definitions exposed by local stdio MCP mode.
 func LocalCatalogTools() []models.Tool {
 	out := make([]models.Tool, 0, len(DefaultCatalogTools())+1)
 	out = append(out, DefaultCatalogTools()...)
-	out = append(out, localBashTool("", false, nil))
+	out = append(out, localBashTool("", false, nil, nil))
 	return out
 }
 
@@ -131,7 +148,7 @@ func (s *LocalSession) buildRegistry(readOnly bool) *tools.Registry {
 		for _, t := range []models.Tool{
 			builtin.WriteFileTool(),
 			builtin.EditFileTool(),
-			localBashTool(s.defaultDir, s.guardBash, s.noteGitRewrite),
+			localBashTool(s.defaultDir, s.guardBash, s.tasks, s.noteGitRewrite),
 		} {
 			_ = reg.Register(wrapToolForLocal(t, s))
 		}
@@ -245,24 +262,81 @@ func resolveLocalPath(baseDir, raw string) string {
 	return filepath.Clean(p)
 }
 
-func localBashTool(defaultDir string, guardBash bool, onGitRewrite func(dir, cmdStr string, exitCode int)) models.Tool {
+func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, onGitRewrite func(dir, cmdStr string, exitCode int)) models.Tool {
 	return models.Tool{
 		Name:        "bash",
-		Description: "Run a shell command in cwd (default: configured default_dir; supports ~/ expansion; default timeout 16s, max 60s; desktop MCP clients often cancel around 20s, so prefer targeted test filters or redirect long builds to a log file). Returns JSON {stdout, stderr, exit_code}.",
+		Description: `Run a shell command in cwd (default: configured default_dir; supports ~/ expansion). Short commands return JSON {stdout, stderr, exit_code} directly. Commands that exceed the wait timeout (or started with background=true) continue running in the daemon background (up to max_task_runtime, default 30m) with live log_path and return {task_id, status: "running", log_path, stdout, stderr}. Manage background tasks via the same bash tool using task_id + action (status|wait|kill) or action="list".`,
 		Groups:      []string{"ops"},
 		InputSchema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{
-				"command": map[string]any{"type": "string", "description": "Shell command to execute"},
-				"cwd":     map[string]any{"type": "string", "description": "Working directory (absolute, ~/, or relative to default_dir)"},
-				"timeout": map[string]any{"type": "number", "description": "Timeout in seconds (default 16, max 60)"},
+				"command":    map[string]any{"type": "string", "description": "Shell command to execute (required unless task_id or action='list' is set)"},
+				"cwd":        map[string]any{"type": "string", "description": "Working directory (absolute, ~/, or relative to default_dir)"},
+				"timeout":    map[string]any{"type": "number", "description": "Seconds to wait before returning (default 30, max 300). If still running, the command is promoted to background instead of killed."},
+				"background": map[string]any{"type": "boolean", "description": "Start immediately in background and return task_id + log_path without waiting"},
+				"task_id":    map[string]any{"type": "string", "description": "Background task ID to inspect, wait on, or kill"},
+				"action":     map[string]any{"type": "string", "enum": []any{"status", "wait", "kill", "list"}, "description": "Task management action (defaults to 'status' when task_id is provided)"},
+				"offset":     map[string]any{"type": "number", "description": "Optional byte offset into task log for incremental reading with task_id"},
 			},
-			"required": []any{"command"},
 		},
 		Handler: func(ctx context.Context, call models.ToolCall) (models.ToolResult, error) {
+			if tasks == nil {
+				return failedToolResult(call, "bash task manager is not initialized"), nil
+			}
+
+			action := strings.ToLower(strings.TrimSpace(stringArg(call.Arguments, "action")))
+			taskID := strings.TrimSpace(stringArg(call.Arguments, "task_id"))
+			offsetVal, hasOffset := call.Arguments["offset"].(float64)
+			offset := int64(offsetVal)
+
+			if action == "list" {
+				payload := taskListPayload(tasks.list())
+				raw, _ := json.Marshal(payload)
+				return models.ToolResult{CallID: call.ID, ToolName: call.Name, Content: string(raw), Data: payload}, nil
+			}
+
+			if taskID != "" {
+				if action == "" {
+					action = "status"
+				}
+				switch action {
+				case "status":
+					t, ok := tasks.get(taskID)
+					if !ok {
+						return failedToolResult(call, fmt.Sprintf("unknown task_id %q", taskID)), nil
+					}
+					t.mu.Lock()
+					snap := t.snapshotLocked()
+					t.mu.Unlock()
+					return formatTaskResult(call, snap, hasOffset, offset), nil
+
+				case "wait":
+					t, ok := tasks.get(taskID)
+					if !ok {
+						return failedToolResult(call, fmt.Sprintf("unknown task_id %q", taskID)), nil
+					}
+					waitDur := tasks.resolveWaitTimeout(ctx, call.Arguments)
+					_ = tasks.wait(ctx, t, waitDur)
+					t.mu.Lock()
+					snap := t.snapshotLocked()
+					t.mu.Unlock()
+					return formatTaskResult(call, snap, hasOffset, offset), nil
+
+				case "kill":
+					snap, err := tasks.kill(taskID)
+					if err != nil {
+						return failedToolResult(call, err.Error()), nil
+					}
+					return formatTaskResult(call, snap, false, 0), nil
+
+				default:
+					return failedToolResult(call, fmt.Sprintf("unsupported bash action %q (use status, wait, kill, or list)", action)), nil
+				}
+			}
+
 			cmdStr, _ := firstStringArg(call.Arguments, "command", "CommandLine")
 			if cmdStr == "" {
-				return failedToolResult(call, "command is required"), nil
+				return failedToolResult(call, "command is required (or pass task_id / action='list')"), nil
 			}
 
 			dir := defaultDir
@@ -277,17 +351,71 @@ func localBashTool(defaultDir string, guardBash bool, onGitRewrite func(dir, cmd
 					return failedToolResult(call, "command blocked by guardrail: "+reason), nil
 				}
 			}
-			res := execBashCall(ctx, call, dir, cmdStr)
+
+			var onFinish func(int)
 			if onGitRewrite != nil && likelyGitRewrite(cmdStr) {
-				exitCode := -1
-				if ec, ok := res.Data["exit_code"].(int); ok {
-					exitCode = ec
+				onFinish = func(exitCode int) {
+					onGitRewrite(dir, cmdStr, exitCode)
 				}
-				onGitRewrite(dir, cmdStr, exitCode)
 			}
-			return res, nil
+
+			task, err := tasks.start(dir, cmdStr, onFinish)
+			if err != nil {
+				return failedToolResult(call, err.Error()), nil
+			}
+
+			bg, _ := call.Arguments["background"].(bool)
+			if bg {
+				if err := tasks.promote(task); err != nil {
+					return failedToolResult(call, err.Error()), nil
+				}
+				task.mu.Lock()
+				snap := task.snapshotLocked()
+				task.mu.Unlock()
+				return formatTaskResult(call, snap, false, 0), nil
+			}
+
+			waitDur := tasks.resolveWaitTimeout(ctx, call.Arguments)
+			if finished := tasks.wait(ctx, task, waitDur); finished {
+				task.mu.Lock()
+				snap := task.snapshotLocked()
+				task.mu.Unlock()
+
+				stdout := snap.Stdout
+				stderr := snap.Stderr
+				if len(stdout)+len(stderr) > bashOutputCap {
+					stdout = truncateHeadTail(stdout, bashOutputCap)
+					stderr = truncateHeadTail(stderr, max(0, bashOutputCap-len(stdout)))
+				}
+				payload := map[string]any{
+					"stdout":    stdout,
+					"stderr":    stderr,
+					"exit_code": snap.ExitCode,
+				}
+				raw, _ := json.Marshal(payload)
+				return models.ToolResult{
+					CallID:   call.ID,
+					ToolName: call.Name,
+					Content:  string(raw),
+					Data:     payload,
+				}, nil
+			}
+
+			// Wait elapsed or client cancelled: promote to background instead of killing long-running builds/tests.
+			if err := tasks.promote(task); err != nil {
+				return failedToolResult(call, err.Error()), nil
+			}
+			task.mu.Lock()
+			snap := task.snapshotLocked()
+			task.mu.Unlock()
+			return formatTaskResult(call, snap, false, 0), nil
 		},
 	}
+}
+
+func stringArg(args map[string]any, key string) string {
+	s, _ := args[key].(string)
+	return s
 }
 
 func localTrackerScope(path string) string {

@@ -16,8 +16,16 @@ type Config struct {
 	OAuth           OAuthConfig  `yaml:"oauth"`
 	TrustLocal      bool         `yaml:"trust_local"`
 	Log             LogConfig    `yaml:"log"`
+	Bash            BashConfig   `yaml:"bash"`
 	ScrubSecretEnvs []string     `yaml:"scrub_secret_envs"`
 	DefaultDir      string       `yaml:"default_dir"`
+}
+
+type BashConfig struct {
+	DefaultTimeout time.Duration `yaml:"default_timeout"`
+	MaxTimeout     time.Duration `yaml:"max_timeout"`
+	MaxTaskRuntime time.Duration `yaml:"max_task_runtime"`
+	TaskLogDir     string        `yaml:"task_log_dir"`
 }
 
 type ServerConfig struct {
@@ -119,6 +127,19 @@ func (c *Config) normalizeAndValidate(requirePublicURL bool) error {
 	}
 
 	c.Log.ToolCallsFile = ExpandHome(strings.TrimSpace(c.Log.ToolCallsFile))
+	if c.Bash.DefaultTimeout <= 0 {
+		c.Bash.DefaultTimeout = 30 * time.Second
+	}
+	if c.Bash.MaxTimeout <= 0 {
+		c.Bash.MaxTimeout = 300 * time.Second
+	}
+	if c.Bash.DefaultTimeout > c.Bash.MaxTimeout {
+		c.Bash.DefaultTimeout = c.Bash.MaxTimeout
+	}
+	if c.Bash.MaxTaskRuntime <= 0 {
+		c.Bash.MaxTaskRuntime = 30 * time.Minute
+	}
+	c.Bash.TaskLogDir = ExpandHome(strings.TrimSpace(c.Bash.TaskLogDir))
 	return nil
 }
 

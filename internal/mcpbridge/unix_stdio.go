@@ -22,15 +22,25 @@ import (
 )
 
 const (
-	maxStdioMessageBytes = 16 << 20 // 16 MiB per JSON-RPC frame (avoids bufio.Scanner's 64 KiB cap)
-	maxStdioConcurrency  = 16
-	unixMCPURL           = "http://unix/mcp"
-	unixHealthURL        = "http://unix/healthz"
-	unixInstanceHeader   = "X-DeepAI-Instance"
-	toolsListChangedMsg  = `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`
+	maxStdioMessageBytes  = 16 << 20 // 16 MiB per JSON-RPC frame (avoids bufio.Scanner's 64 KiB cap)
+	maxStdioConcurrency   = 16
+	unixMCPURL            = "http://unix/mcp"
+	unixHealthURL         = "http://unix/healthz"
+	unixTasksURL          = "http://unix/tasks"
+	unixInstanceHeader    = "X-DeepAI-Instance"
+	unixClientHeader      = "X-DeepAI-Client"
+	unixBashTimeoutHeader = "X-DeepAI-Bash-Timeout"
+	unixBashMaxHeader     = "X-DeepAI-Bash-Max-Timeout"
+	toolsListChangedMsg   = `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`
 )
 
 var unixDaemonWatchInterval = 2 * time.Second
+
+// ConnectOptions configures per-client overrides forwarded from --connect to the shared Unix daemon.
+type ConnectOptions struct {
+	BashTimeout    time.Duration
+	BashMaxTimeout time.Duration
+}
 
 // ServeUnix runs the MCP Streamable HTTP handler on a local Unix domain socket (0600)
 // so a single resident daemon retains LocalSession and ReadTracker state across
@@ -82,11 +92,48 @@ func ServeUnix(ctx context.Context, sockPath string, cfg EndpointConfig) error {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok\n"))
 	})
+	mux.HandleFunc("GET /tasks", func(w http.ResponseWriter, r *http.Request) {
+		snaps := cfg.Local.TaskSnapshots()
+		if r.URL.Query().Get("format") == "text" {
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(formatTaskListText(snaps)))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(taskListPayload(snaps))
+	})
 	mux.Handle("/mcp", NewStreamableHandler(cfg))
+
+	if cfg.Local != nil {
+		defer cfg.Local.Close()
+	}
 
 	srv := &http.Server{
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set(unixInstanceHeader, instanceID)
+			rctx := r.Context()
+			if clientName := strings.TrimSpace(r.Header.Get(unixClientHeader)); clientName != "" {
+				rctx = withClientName(rctx, clientName)
+			}
+			var defTO, maxTO time.Duration
+			if raw := strings.TrimSpace(r.Header.Get(unixBashTimeoutHeader)); raw != "" {
+				if d, derr := time.ParseDuration(raw); derr == nil && d > 0 {
+					defTO = d
+				}
+			}
+			if raw := strings.TrimSpace(r.Header.Get(unixBashMaxHeader)); raw != "" {
+				if d, derr := time.ParseDuration(raw); derr == nil && d > 0 {
+					maxTO = d
+				}
+			}
+			if defTO > 0 || maxTO > 0 {
+				rctx = withBashTimeoutOverride(rctx, defTO, maxTO)
+			}
+			if rctx != r.Context() {
+				r = r.WithContext(rctx)
+			}
 			mux.ServeHTTP(w, r)
 		}),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -118,6 +165,11 @@ func ServeUnix(ctx context.Context, sockPath string, cfg EndpointConfig) error {
 // ConnectUnixStdio bridges newline-delimited MCP JSON-RPC frames between in/out
 // and a resident ServeUnix daemon over sockPath.
 func ConnectUnixStdio(ctx context.Context, sockPath string, in io.Reader, out io.Writer) error {
+	return ConnectUnixStdioWithOptions(ctx, sockPath, in, out, ConnectOptions{})
+}
+
+// ConnectUnixStdioWithOptions bridges newline-delimited MCP JSON-RPC frames with optional per-client overrides.
+func ConnectUnixStdioWithOptions(ctx context.Context, sockPath string, in io.Reader, out io.Writer, opts ConnectOptions) error {
 	sockPath = strings.TrimSpace(sockPath)
 	if sockPath == "" {
 		return errors.New("unix socket path is required")
@@ -166,12 +218,14 @@ func ConnectUnixStdio(ctx context.Context, sockPath string, in io.Reader, out io
 	}()
 
 	var (
-		outMu    sync.Mutex
-		instMu   sync.Mutex
-		lastInst = initInstance
-		wg       sync.WaitGroup
-		watchWG  sync.WaitGroup
-		writeErr error
+		outMu      sync.Mutex
+		instMu     sync.Mutex
+		lastInst   = initInstance
+		clientMu   sync.RWMutex
+		clientName string
+		wg         sync.WaitGroup
+		watchWG    sync.WaitGroup
+		writeErr   error
 	)
 	sem := make(chan struct{}, maxStdioConcurrency)
 
@@ -279,17 +333,26 @@ func ConnectUnixStdio(ctx context.Context, sockPath string, in io.Reader, out io
 				return ctx.Err()
 			}
 
+			if initClient := extractInitializeClientName(trimmed); initClient != "" {
+				clientMu.Lock()
+				clientName = initClient
+				clientMu.Unlock()
+			}
+			clientMu.RLock()
+			curClient := clientName
+			clientMu.RUnlock()
+
 			wg.Add(1)
-			go func(frame []byte) {
+			go func(frame []byte, cName string) {
 				defer wg.Done()
 				defer func() { <-sem }()
-				forwardStdioFrame(ctx, client, frame, writeLine, observeInstance)
-			}(trimmed)
+				forwardStdioFrame(ctx, client, frame, cName, opts, writeLine, observeInstance)
+			}(trimmed, curClient)
 		}
 	}
 }
 
-func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, writeLine func([]byte), observeInstance func(string)) {
+func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, clientName string, opts ConnectOptions, writeLine func([]byte), observeInstance func(string)) {
 	reqID, hasID := extractRequestID(frame)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, unixMCPURL, bytes.NewReader(frame))
@@ -301,6 +364,15 @@ func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, w
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json, text/event-stream")
+	if clientName != "" {
+		req.Header.Set(unixClientHeader, clientName)
+	}
+	if opts.BashTimeout > 0 {
+		req.Header.Set(unixBashTimeoutHeader, opts.BashTimeout.String())
+	}
+	if opts.BashMaxTimeout > 0 {
+		req.Header.Set(unixBashMaxHeader, opts.BashMaxTimeout.String())
+	}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -315,19 +387,13 @@ func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, w
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		if ctx.Err() == nil && hasID {
-			writeLine(marshalRPCError(reqID, -32603, "read daemon response: "+err.Error()))
-		}
-		return
-	}
-
-	if resp.StatusCode == http.StatusAccepted || len(bytes.TrimSpace(body)) == 0 {
+	if resp.StatusCode == http.StatusAccepted {
+		_, _ = io.Copy(io.Discard, resp.Body)
 		observeInstance(resp.Header.Get(unixInstanceHeader))
 		return
 	}
 	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
 		msg := fmt.Sprintf("daemon HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 		slog.Error("daemon returned non-OK status", "status", resp.StatusCode, "body", strings.TrimSpace(string(body)))
 		if hasID {
@@ -337,9 +403,21 @@ func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, w
 	}
 
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
-		for _, ev := range extractSSEDataPayloads(body) {
-			writeLine(ev)
+		if err := streamSSEDataPayloads(resp.Body, writeLine); err != nil && ctx.Err() == nil && hasID {
+			writeLine(marshalRPCError(reqID, -32603, "read daemon SSE stream: "+err.Error()))
 		}
+		observeInstance(resp.Header.Get(unixInstanceHeader))
+		return
+	}
+
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		if ctx.Err() == nil && hasID {
+			writeLine(marshalRPCError(reqID, -32603, "read daemon response: "+err.Error()))
+		}
+		return
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
 		observeInstance(resp.Header.Get(unixInstanceHeader))
 		return
 	}
@@ -347,33 +425,55 @@ func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, w
 	observeInstance(resp.Header.Get(unixInstanceHeader))
 }
 
-func extractSSEDataPayloads(raw []byte) [][]byte {
-	var (
-		out [][]byte
-		cur [][]byte
-	)
+func streamSSEDataPayloads(r io.Reader, emit func([]byte)) error {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var cur [][]byte
 	flush := func() {
 		if len(cur) == 0 {
 			return
 		}
 		joined := bytes.TrimSpace(bytes.Join(cur, []byte("\n")))
 		if len(joined) > 0 {
-			out = append(out, joined)
+			emit(joined)
 		}
 		cur = cur[:0]
 	}
-	for line := range bytes.SplitSeq(raw, []byte("\n")) {
-		line = bytes.TrimRight(line, "\r")
-		if len(bytes.TrimSpace(line)) == 0 {
-			flush()
-			continue
+	for {
+		line, err := readJSONRPCLine(br, maxStdioMessageBytes)
+		if len(line) > 0 || err == nil {
+			line = bytes.TrimRight(line, "\r")
+			if len(bytes.TrimSpace(line)) == 0 {
+				flush()
+			} else if after, ok := bytes.CutPrefix(line, []byte("data:")); ok {
+				cur = append(cur, bytes.TrimPrefix(after, []byte(" ")))
+			}
 		}
-		if after, ok := bytes.CutPrefix(line, []byte("data:")); ok {
-			cur = append(cur, bytes.TrimPrefix(after, []byte(" ")))
+		if err != nil {
+			flush()
+			if errors.Is(err, io.EOF) {
+				return nil
+			}
+			return err
 		}
 	}
-	flush()
-	return out
+}
+
+func extractInitializeClientName(frame []byte) string {
+	var env struct {
+		Method string `json:"method"`
+		Params struct {
+			ClientInfo struct {
+				Name string `json:"name"`
+			} `json:"clientInfo"`
+		} `json:"params"`
+	}
+	if err := json.Unmarshal(frame, &env); err != nil {
+		return ""
+	}
+	if env.Method != "initialize" {
+		return ""
+	}
+	return strings.TrimSpace(env.Params.ClientInfo.Name)
 }
 
 func extractRequestID(frame []byte) (json.RawMessage, bool) {
@@ -424,6 +524,42 @@ func readJSONRPCLine(br *bufio.Reader, maxBytes int) ([]byte, error) {
 			return line, err
 		}
 	}
+}
+
+// QueryUnixTasks queries the resident ServeUnix daemon for active and recent background bash tasks.
+func QueryUnixTasks(ctx context.Context, sockPath string, asJSON bool) (string, error) {
+	sockPath = strings.TrimSpace(sockPath)
+	if sockPath == "" {
+		return "", errors.New("unix socket path is required")
+	}
+	absSock, err := filepath.Abs(sockPath)
+	if err != nil {
+		return "", fmt.Errorf("resolve socket path: %w", err)
+	}
+	client := newUnixHTTPClient(absSock, 5*time.Second)
+	defer client.CloseIdleConnections()
+
+	endpoint := unixTasksURL
+	if !asJSON {
+		endpoint += "?format=text"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", fmt.Errorf("query daemon tasks at %s: %w", absSock, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("daemon HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return string(body), nil
 }
 
 func waitUnixDaemonReady(ctx context.Context, sockPath string) error {

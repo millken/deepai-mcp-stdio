@@ -133,12 +133,20 @@ func runServe(args []string) error {
 		return err
 	}
 
+	bashCfg := mcpbridge.BashTaskConfig{
+		DefaultTimeout: cfg.Bash.DefaultTimeout,
+		MaxTimeout:     cfg.Bash.MaxTimeout,
+		MaxTaskRuntime: cfg.Bash.MaxTaskRuntime,
+		TaskLogDir:     cfg.Bash.TaskLogDir,
+	}
 	sess := mcpbridge.NewLocalSession(mcpbridge.LocalConfig{
 		DefaultDir:  cfg.DefaultDir,
 		MaxOutBytes: cfg.Server.MaxOutputBytes,
 		Scrubber:    mcpbridge.NewScrubber(cfg.ScrubSecretEnvs),
 		GuardBash:   true,
+		Bash:        bashCfg,
 	})
+	defer sess.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()

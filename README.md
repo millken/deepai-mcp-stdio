@@ -10,7 +10,7 @@
 - **统一路径与安全护栏**
   - **直接路径访问**：两种模式均直接接收绝对路径、`~/` 或相对 `default_dir` 的路径（`bash` 支持可选 `cwd` 参数）。
   - **远程 HTTP 额外护栏（`deepai-gemini-app`）**：启用 `bash` 危险命令拦截与受保护分支直推拦截（`main`/`master`/`prod`/`release/*`）。
-  - **通用保护**：两模式均保留 **按 Git 仓库隔离的读前门禁（ReadTracker）**、**输出脱敏与截断**（按 `scrub_secret_envs` 与常见凭据正则脱敏）、`bash` 超时控制（默认 16s / 上限 60s）以及 `log.tool_calls_file` JSONL 审计日志（`0600` 权限）。
+  - **通用保护**：两模式均保留 **按 Git 仓库隔离的读前门禁（ReadTracker）**、**输出脱敏与截断**（按 `scrub_secret_envs` 与常见凭据正则脱敏）、`bash` 异步后台任务与进度流式推送（默认等待 30s / 上限 300s，超长命令自动转后台最长运行 30m，支持 `notifications/progress` 实时进度以及 `--tasks` / `GET /tasks` 实时查看运行中命令与耗时）以及 `log.tool_calls_file` JSONL 审计日志（`0600` 权限）。
 
 ## 工具清单
 
@@ -19,7 +19,7 @@
 | `read_file` / `glob` / `grep` / `code_map` | ✅ | ✅ | ✅ | 代码浏览、搜索与结构映射 |
 | `run_code` | ✅（仅只读工具） | ✅ | ✅ | 单轮内执行 ES2023 脚本批量编排工具调用 |
 | `write_file` / `edit_file` | ❌ | ✅ | ✅ | 文件写入与原子多块/容错编辑 |
-| `bash` | ❌ | ✅（支持 `cwd`，无命令黑名单） | ✅（支持 `cwd`，受控护栏） | 执行 Shell 命令（默认 16s / 上限 60s） |
+| `bash` | ❌ | ✅（支持 `cwd`，无命令黑名单） | ✅（支持 `cwd`，受控护栏） | 执行 Shell 命令（默认等待 30s / 上限 300s，超时自动转后台并支持 `task_id` + `status|wait|kill|list` 与进度推送） |
 
 ## 编译与安装
 
@@ -148,6 +148,8 @@ deepai-mcp-stdio --trust-local --dir ~/github.com
 - `--dir`：相对路径与命令默认工作目录（支持 `~/` 展开，省略时默认使用当前工作目录）。
 - `--trust-local`：在本地受信任环境下将桥接工具注解设为 `readOnlyHint=true` / `destructiveHint=false`，减少桌面客户端每次写文件或执行命令时的重复确认弹窗。
 - `--readonly`：仅暴露只读工具（`read_file`/`glob`/`grep`/`code_map` 及只读 `run_code`）。
+- `--bash-timeout` / `--bash-max-timeout`：覆盖 `bash` 默认等待时长与上限（在 `--connect` 模式下按客户端单独透传给共享 daemon，互不影响）。
+- `--tasks`：查询本机常驻 daemon 当前运行中与最近的后台 `bash` 任务（命令、目录、耗时、PID、日志路径与最新输出行；默认连 `~/.local/state/deepai/mcp.sock`，可配 `--connect` 指定 socket，也可执行 `make tasks`）。
 
 **方式 B：复用 YAML 配置文件**
 
@@ -228,7 +230,8 @@ launchctl load -w ~/Library/LaunchAgents/com.millken.deepai-mcp-daemon.plist
 - `server.max_output_bytes` / `server.context_window`：单次工具输出上限（默认 `50KB`）与上下文窗口大小（默认 `128000`）。
 - `oauth.*`：SQLite 状态库路径（`db_path`）、Token TTL、登录用户名、密码哈希环境变量名（`DEEPAI_MCP_PASSWORD_HASH`）、可选 TOTP 密钥环境变量名（`DEEPAI_MCP_TOTP_SECRET`）以及允许的回调前缀白名单。
 - `trust_local`：布尔值（默认 `false`），仅对 `deepai-mcp-stdio` 生效；设为 `true` 等效于传入 `--trust-local`，HTTP 模式始终忽略该项。
-- `log.tool_calls_file`：可选 JSONL 审计日志路径（支持 `~/` 展开），开启后记录每次外部 MCP 工具调用的工具名、主体、耗时、输出字节数与错误摘要。
+- `log.tool_calls_file`：可选 JSONL 审计日志路径（支持 `~/` 展开），开启后记录每次外部 MCP 工具调用的工具名、客户端名（`client`）、主体、耗时、输出字节数与错误摘要。
+- `bash.*`：配置 `default_timeout`（默认 `30s`）、`max_timeout`（默认 `300s`）、`max_task_runtime`（默认 `30m`）与 `task_log_dir`（默认 `~/.local/state/deepai/tasks`）。
 - `scrub_secret_envs`：需要从工具输出中自动脱敏的环境变量名列表。
 - `default_dir`：相对路径与命令的默认工作目录（支持 `~/` 展开，可选，省略时取进程当前目录）。
 

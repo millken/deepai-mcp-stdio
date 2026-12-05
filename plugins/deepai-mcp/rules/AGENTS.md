@@ -6,6 +6,6 @@ When working with local codebases, files, or shell commands, prefer the `deepai-
 - **Codebase exploration**: Use `code_map` first when exploring an unfamiliar repository or sizing up files (`depth=tree`, `depth=symbols`, `depth=api`, or `include_content=true` for a subtree).
 - **File search & reading**: Use `glob`, `grep`, and `read_file` (supports `start_line`/`end_line` and structural outlines for large files; for `2+` files, batch them in `run_code`).
 - **Editing & writing**: Use `edit_file` (always read the file with `deepai-mcp_local`'s `read_file` first to satisfy ReadTracker) and `write_file`.
-- **Shell commands**: Use `bash` for quick local shell commands (timeout up to 60s).
+- **Shell commands**: Use `bash` for local shell commands; long-running builds/tests automatically promote to background tasks with `task_id` + `log_path` (or pass `background: true`) and can be managed via `bash` with `task_id` and `action: "wait" | "status" | "kill" | "list"`.
 
-Fall back to Antigravity's built-in tools for capabilities `deepai-mcp_local` does not cover (such as Antigravity artifacts, long-running/daemon commands exceeding 60s, image/PDF/audio/video reading, browser automation, subagents, or web search).
+Fall back to Antigravity's built-in tools for capabilities `deepai-mcp_local` does not cover (such as Antigravity artifacts, image/PDF/audio/video reading, browser automation, subagents, or web search).

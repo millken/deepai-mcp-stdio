@@ -25,6 +25,12 @@ trust_local: false
 log:
   tool_calls_file: ""
 
+bash:
+  default_timeout: "30s"
+  max_timeout: "300s"
+  max_task_runtime: "30m"
+  task_log_dir: ""
+
 scrub_secret_envs:
   - "GH_TOKEN"
   - "DEEPAI_MCP_TOTP_SECRET"

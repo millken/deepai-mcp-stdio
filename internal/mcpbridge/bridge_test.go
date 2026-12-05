@@ -131,10 +131,10 @@ func TestToolCallLogging(t *testing.T) {
 	defer closer.Close()
 
 	longScript := strings.Repeat("a", maxLoggedArgLen+50)
-	logToolCall(logger, "local", "run_code", true, map[string]any{
+	logToolCall(logger, "local", "claude-code", "run_code", true, map[string]any{
 		"script": longScript,
 	}, 12*time.Millisecond, 256, "")
-	logToolCall(logger, "local", "read_file", true, map[string]any{
+	logToolCall(logger, "local", "", "read_file", true, map[string]any{
 		"path": "missing.go",
 	}, 2*time.Millisecond, 0, "file not found")
 
@@ -155,7 +155,7 @@ func TestToolCallLogging(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
 		t.Fatalf("unmarshal line 0: %v", err)
 	}
-	if first["tool"] != "run_code" || first["status"] != "ok" {
+	if first["tool"] != "run_code" || first["client"] != "claude-code" || first["status"] != "ok" {
 		t.Fatalf("unexpected first record: %+v", first)
 	}
 	if _, hasWS := first["workspace"]; hasWS {
@@ -176,5 +176,8 @@ func TestToolCallLogging(t *testing.T) {
 	}
 	if _, hasWS := second["workspace"]; hasWS {
 		t.Fatalf("unexpected workspace key in second record: %+v", second)
+	}
+	if _, hasClient := second["client"]; hasClient {
+		t.Fatalf("expected empty client to be omitted: %+v", second)
 	}
 }
