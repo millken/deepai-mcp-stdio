@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -30,9 +29,6 @@ func TestHTTPStreamableMCPAndOAuthEndToEnd(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n// FIND_ME_TOKEN\n"), 0o644); err != nil {
 		t.Fatalf("write main.go: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "secret.pem"), []byte("FIND_ME_TOKEN_IN_PEM\n"), 0o644); err != nil {
-		t.Fatalf("write secret.pem: %v", err)
-	}
 
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
@@ -41,19 +37,11 @@ func TestHTTPStreamableMCPAndOAuthEndToEnd(t *testing.T) {
 	db.SetMaxOpenConns(1)
 	t.Cleanup(func() { _ = db.Close() })
 
-	pool := NewSessionPool(PoolConfig{
-		Workspaces: map[string]WorkspaceConfig{
-			"demo": {
-				Name:       "demo",
-				Root:       dir,
-				AllowWrite: true,
-				DenyPaths:  []string{".env", "*.pem"},
-			},
-		},
-		DefaultWS:   "demo",
-		IdleTTL:     time.Minute,
+	sess := NewLocalSession(LocalConfig{
+		DefaultDir:  dir,
 		MaxOutBytes: 8192,
 		Scrubber:    NewScrubber(nil),
+		GuardBash:   true,
 	})
 
 	var ts *httptest.Server
@@ -78,7 +66,7 @@ func TestHTTPStreamableMCPAndOAuthEndToEnd(t *testing.T) {
 		ServerName: "deepai-readonly",
 		Version:    "0.1.0",
 		ReadOnly:   true,
-		Pool:       pool,
+		Local:      sess,
 	})))
 
 	client := &http.Client{
@@ -231,19 +219,19 @@ func TestHTTPStreamableMCPAndOAuthEndToEnd(t *testing.T) {
 		t.Fatalf("missing readOnlyHint annotation in tools/list: %s", string(listJSON))
 	}
 
-	// 5. grep on "." must return main.go match but filter out secret.pem.
+	// 5. grep on default_dir returns main.go match without needing any workspace argument.
 	grepResp := callMCP(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      3,
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "grep",
-			"arguments": map[string]any{"workspace": "demo", "pattern": "FIND_ME_TOKEN"},
+			"arguments": map[string]any{"pattern": "FIND_ME_TOKEN"},
 		},
 	})
 	grepStr, _ := json.Marshal(grepResp)
-	if !strings.Contains(string(grepStr), "main.go") || strings.Contains(string(grepStr), "secret.pem") {
-		t.Fatalf("grep DenyPaths filter failed: %s", string(grepStr))
+	if !strings.Contains(string(grepStr), "main.go") {
+		t.Fatalf("grep missing main.go: %s", string(grepStr))
 	}
 
 	// 6. run_code constructed secret must be scrubbed at Execute exit.
@@ -253,7 +241,7 @@ func TestHTTPStreamableMCPAndOAuthEndToEnd(t *testing.T) {
 		"method":  "tools/call",
 		"params": map[string]any{
 			"name":      "run_code",
-			"arguments": map[string]any{"workspace": "demo", "script": `return "ghp_" + "1234567890abcdefghij1234567890";`},
+			"arguments": map[string]any{"script": `return "ghp_" + "1234567890abcdefghij1234567890";`},
 		},
 	})
 	rcStr, _ := json.Marshal(rcResp)

@@ -13,7 +13,7 @@ import (
 	"github.com/millken/deepai/pkg/models"
 )
 
-func setupTestPool(t *testing.T) (*SessionPool, string) {
+func setupTestSession(t *testing.T) (*LocalSession, string) {
 	t.Helper()
 	dir := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
@@ -22,99 +22,17 @@ func setupTestPool(t *testing.T) (*SessionPool, string) {
 	if err := os.WriteFile(filepath.Join(dir, "hello.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
 		t.Fatalf("write hello.txt: %v", err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".env"), []byte("SECRET=123\n"), 0o644); err != nil {
-		t.Fatalf("write .env: %v", err)
-	}
 
-	pool := NewSessionPool(PoolConfig{
-		Workspaces: map[string]WorkspaceConfig{
-			"demo": {
-				Name:       "demo",
-				Root:       dir,
-				AllowWrite: true,
-				DenyPaths:  []string{".env", "*.pem", ".run", "secret.go"},
-			},
-		},
-		DefaultWS:   "demo",
-		IdleTTL:     time.Minute,
+	sess := NewLocalSession(LocalConfig{
+		DefaultDir:  dir,
 		MaxOutBytes: 4096,
 		Scrubber:    NewScrubber(nil),
 	})
-	return pool, dir
-}
-
-func TestPathEscapeAndDenyList(t *testing.T) {
-	pool, dir := setupTestPool(t)
-	if err := os.MkdirAll(filepath.Join(dir, ".run"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".run", "state.db"), []byte("sqlite-data"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "secret.go"), []byte("package demo\nfunc SecretKey() {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "pub.go"), []byte("package demo\nfunc PublicAPI() {}\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	outsideDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(outsideDir, "outside.txt"), []byte("outside"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	_ = os.Symlink(outsideDir, filepath.Join(dir, "outlink"))
-
-	sess, err := pool.Acquire("u1", "demo")
-	if err != nil {
-		t.Fatalf("Acquire: %v", err)
-	}
-
-	if _, err := sess.Execute(context.Background(), "read_file", map[string]any{"path": "../etc/passwd"}, true, 64000); err == nil {
-		t.Fatal("expected path escape error")
-	}
-	if _, err := sess.Execute(context.Background(), "read_file", map[string]any{"path": ".env"}, true, 64000); err == nil {
-		t.Fatal("expected deny_paths error for .env")
-	}
-	if _, err := sess.Execute(context.Background(), "read_file", map[string]any{"path": ".run/state.db"}, true, 64000); err == nil {
-		t.Fatal("expected directory deny_paths error for .run/state.db")
-	}
-	for _, badPat := range []string{"~/*", " /etc/*", "../outside/*"} {
-		if _, err := sess.Execute(context.Background(), "glob", map[string]any{"pattern": badPat}, true, 64000); err == nil {
-			t.Fatalf("expected glob pattern %q to be rejected", badPat)
-		}
-	}
-
-	globRes, err := sess.Execute(context.Background(), "glob", map[string]any{"pattern": "*"}, true, 64000)
-	if err != nil {
-		t.Fatalf("glob *: %v", err)
-	}
-	if strings.Contains(globRes.Content, "outlink") || strings.Contains(globRes.Content, "secret.go") || strings.Contains(globRes.Content, ".run") {
-		t.Fatalf("glob leaked denied or outside symlink entry: %s", globRes.Content)
-	}
-
-	for _, args := range []map[string]any{
-		{"depth": "tree"},
-		{"depth": "symbols"},
-		{"include_content": true, "include_hidden": true},
-	} {
-		cmRes, err := sess.Execute(context.Background(), "code_map", args, true, 64000)
-		if err != nil {
-			t.Fatalf("code_map %+v: %v", args, err)
-		}
-		if strings.Contains(cmRes.Content, "secret.go") || strings.Contains(cmRes.Content, "SecretKey") {
-			t.Fatalf("code_map %+v leaked denied file: %s", args, cmRes.Content)
-		}
-		if !strings.Contains(cmRes.Content, "pub.go") {
-			t.Fatalf("code_map %+v missing pub.go: %s", args, cmRes.Content)
-		}
-	}
+	return sess, dir
 }
 
 func TestReadTrackerAcrossCallsAndReadOnlyRunCode(t *testing.T) {
-	pool, dir := setupTestPool(t)
-	sess, err := pool.Acquire("u1", "demo")
-	if err != nil {
-		t.Fatalf("Acquire: %v", err)
-	}
+	sess, dir := setupTestSession(t)
 
 	res, err := sess.Execute(context.Background(), "edit_file", map[string]any{
 		"path":       "hello.txt",
@@ -157,16 +75,12 @@ func TestReadTrackerAcrossCallsAndReadOnlyRunCode(t *testing.T) {
 }
 
 func TestSecretScrubbing(t *testing.T) {
-	pool, dir := setupTestPool(t)
-	fakeTok := "ghp_1234567890abcdefghij1234567890"
+	sess, dir := setupTestSession(t)
+	fakeTok := "ghp_" + "1234567890abcdefghij1234567890"
 	if err := os.WriteFile(filepath.Join(dir, "leak.txt"), []byte("token="+fakeTok+"\n"), 0o644); err != nil {
 		t.Fatalf("write leak.txt: %v", err)
 	}
 
-	sess, err := pool.Acquire("u1", "demo")
-	if err != nil {
-		t.Fatalf("Acquire: %v", err)
-	}
 	res, err := sess.Execute(context.Background(), "read_file", map[string]any{"path": "leak.txt"}, true, 64000)
 	if err != nil {
 		t.Fatalf("read_file: %v", err)
@@ -217,11 +131,10 @@ func TestToolCallLogging(t *testing.T) {
 	defer closer.Close()
 
 	longScript := strings.Repeat("a", maxLoggedArgLen+50)
-	logToolCall(logger, "local", "deepai", "run_code", true, map[string]any{
-		"workspace": "deepai",
-		"script":    longScript,
+	logToolCall(logger, "local", "run_code", true, map[string]any{
+		"script": longScript,
 	}, 12*time.Millisecond, 256, "")
-	logToolCall(logger, "local", "deepai", "read_file", true, map[string]any{
+	logToolCall(logger, "local", "read_file", true, map[string]any{
 		"path": "missing.go",
 	}, 2*time.Millisecond, 0, "file not found")
 
@@ -242,8 +155,11 @@ func TestToolCallLogging(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &first); err != nil {
 		t.Fatalf("unmarshal line 0: %v", err)
 	}
-	if first["tool"] != "run_code" || first["workspace"] != "deepai" || first["status"] != "ok" {
+	if first["tool"] != "run_code" || first["status"] != "ok" {
 		t.Fatalf("unexpected first record: %+v", first)
+	}
+	if _, hasWS := first["workspace"]; hasWS {
+		t.Fatalf("unexpected workspace key in log record: %+v", first)
 	}
 	argsMap, _ := first["args"].(map[string]any)
 	gotScript, _ := argsMap["script"].(string)
@@ -257,5 +173,8 @@ func TestToolCallLogging(t *testing.T) {
 	}
 	if second["status"] != "error" || second["error"] != "file not found" {
 		t.Fatalf("unexpected second record: %+v", second)
+	}
+	if _, hasWS := second["workspace"]; hasWS {
+		t.Fatalf("unexpected workspace key in second record: %+v", second)
 	}
 }

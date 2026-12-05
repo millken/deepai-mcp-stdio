@@ -1,16 +1,16 @@
 # deepai-gemini-app
 
-将 [`deepai`](https://github.com/millken/deepai) 的多工作区代码阅读、编辑、`run_code` 批量脚本与受控 Git/Shell 执行能力，通过 **MCP (Model Context Protocol)** 暴露给 **Gemini Connected Apps**（远程 Streamable HTTP + OAuth 2.1）以及本地桌面/CLI MCP 客户端（Stdio）。
+将 [`deepai`](https://github.com/millken/deepai) 的代码阅读、编辑、`run_code` 批量脚本与 Shell 执行能力，通过 **MCP (Model Context Protocol)** 暴露给 **Gemini Connected Apps**（远程 Streamable HTTP + OAuth 2.1）以及本地桌面/CLI MCP 客户端（Stdio）。
 
 ## 核心特性
 
 - **双传输模式**
   - `deepai-gemini-app`：Streamable HTTP MCP 服务端，内置符合 Gemini Connected Apps 要求的 **OAuth 2.1（Discovery + DCR + PKCE + SQLite 持久化 + 可选 TOTP）**，同时提供 `/mcp/readonly`（只读分析）与 `/mcp`（完整读写与执行）两个端点。
-  - `deepai-mcp-stdio`：零认证本地 Stdio MCP 服务端，所有日志输出至 `stderr`，严格保留 `stdout` 用于 JSON-RPC 通信；**直接按本机常规路径操作**（无 `workspace` 参数、无路径隔离与 `deny_paths`、无命令/分支拦截），支持 `--dir` / YAML 配置、`--trust-local` 本地免确认提示，以及 `--listen-unix` / `--connect` 本机常驻 Unix Socket 守护进程模式。
-- **能力与安全护栏**
-  - **远程 HTTP 模式（`deepai-gemini-app`）**：保留多工作区路由（自动注入 `workspace` 参数）、符号链接解析与工作区路径隔离、`deny_paths` 黑名单、`bash` 命令黑名单与受保护分支拦截（`main`/`master`/`prod`/`release/*`）。
-  - **本地 Stdio 模式（`deepai-mcp-stdio`）**：直接使用绝对路径、`~/` 或相对 `default_dir` 的路径（`bash` 支持 `cwd` 参数），不启用路径与命令黑名单。
-  - **通用保护**：两模式均保留 **读前门禁（ReadTracker）**、**输出脱敏与截断**（按 `scrub_secret_envs` 与常见凭据正则脱敏）、`bash` 超时控制（默认 30s / 上限 60s）以及 `log.tool_calls_file` JSONL 审计日志（`0600` 权限）。
+  - `deepai-mcp-stdio`：零认证本地 Stdio MCP 服务端，所有日志输出至 `stderr`，严格保留 `stdout` 用于 JSON-RPC 通信；支持 `--dir` / YAML 配置、`--trust-local` 本地免确认提示，以及 `--listen-unix` / `--connect` 本机常驻 Unix Socket 守护进程模式。
+- **统一路径与安全护栏**
+  - **直接路径访问**：两种模式均直接接收绝对路径、`~/` 或相对 `default_dir` 的路径（`bash` 支持可选 `cwd` 参数）。
+  - **远程 HTTP 额外护栏（`deepai-gemini-app`）**：启用 `bash` 危险命令拦截与受保护分支直推拦截（`main`/`master`/`prod`/`release/*`）。
+  - **通用保护**：两模式均保留 **按 Git 仓库隔离的读前门禁（ReadTracker）**、**输出脱敏与截断**（按 `scrub_secret_envs` 与常见凭据正则脱敏）、`bash` 超时控制（默认 16s / 上限 60s）以及 `log.tool_calls_file` JSONL 审计日志（`0600` 权限）。
 
 ## 工具清单
 
@@ -19,24 +19,29 @@
 | `read_file` / `glob` / `grep` / `code_map` | ✅ | ✅ | ✅ | 代码浏览、搜索与结构映射 |
 | `run_code` | ✅（仅只读工具） | ✅ | ✅ | 单轮内执行 ES2023 脚本批量编排工具调用 |
 | `write_file` / `edit_file` | ❌ | ✅ | ✅ | 文件写入与原子多块/容错编辑 |
-| `bash` | ❌ | ✅（支持 `cwd`，无命令黑名单） | ✅（受控护栏） | 执行 Shell 命令（默认 30s / 上限 60s） |
-| `git_commit_push` / `pr_create` | ❌ | ❌（直接用 `bash`） | ✅ | 特性分支提交推送与 `gh pr create`（仅 HTTP 模式） |
+| `bash` | ❌ | ✅（支持 `cwd`，无命令黑名单） | ✅（支持 `cwd`，受控护栏） | 执行 Shell 命令（默认 16s / 上限 60s） |
 
 ## 编译与安装
 
-需要 Go 1.26+（当前 `go.mod` 通过 `replace` 指向同级目录 `../deepai`）。
+需要 Go 1.26+。
 
 ```bash
-# 编译 HTTP 服务端与 Stdio 服务端到 ./bin/
+# 自动识别当前系统与架构编译到 ./bin/（支持覆盖 GOOS/GOARCH，例如 make build GOOS=linux GOARCH=amd64）
 make build
 make build-stdio
 
-# 交叉编译 Linux amd64 HTTP 服务端二进制
+# 交叉编译带平台后缀的 Linux 二进制（默认 LINUX_ARCH=amd64，可覆盖为 arm64）
 make build-linux
+make build-stdio-linux
 
-# 安装到 ~/.local/bin/
+# 安装到 ~/.local/bin/（若已安装守护进程会自动重启）
 make install
 make install-stdio
+
+# 安装/重启/卸载本机常驻守护进程（macOS 使用 LaunchAgent，Linux 使用 systemd --user）
+make install-daemon
+make restart-daemon
+make uninstall-daemon
 ```
 
 ## 模式一：远程 HTTP MCP（接入 Gemini Connected Apps）
@@ -61,7 +66,7 @@ TUNNEL_NAME=deepai-mcp TUNNEL_HOSTNAME=mcp.yourdomain.com ./scripts/cf-tunnel-bo
 cloudflared tunnel run deepai-mcp
 
 # 3. 准备配置文件并启动服务
-cp -n config.example.yaml config.yaml   # 修改 public_base_url 与 workspaces.root
+cp -n config.example.yaml config.yaml   # 修改 public_base_url 与 default_dir
 export DEEPAI_MCP_PASSWORD_HASH="$(./bin/deepai-gemini-app hash-password --password '你的登录密码')"
 # 可选：开启 TOTP 二次验证
 # export DEEPAI_MCP_TOTP_SECRET="YOUR_BASE32_SECRET"
@@ -124,14 +129,14 @@ curl -i -sS -X POST "https://mcp.yourdomain.com/mcp/readonly" -H "Content-Type: 
 3. **自动 OAuth 握手**：服务端已实现标准 Discovery + DCR + PKCE，无需手动填写 Client ID/Secret，直接点击 **Next**。
 4. **登录授权**：浏览器跳转到 `/oauth/authorize` 后，输入配置的用户名（默认 `admin`）、密码（以及可选 TOTP），点击 **Approve** 完成持久化绑定。
 5. **对话实测**：新建对话后通过 `@` 触发对应应用（Web 与手机 App 均可用）：
-   - 只读测试：`@deepai 请列出 deepai 工作区下 pkg/tools/builtin 目录的所有文件，并概括 edit_file 的核心逻辑。`
-   - 读写/测试：`@deepai 在 deepai-gemini-app 工作区跑一下 go test ./... 并查看当前 git status。`
+   - 只读测试：`@deepai 请列出 pkg/tools/builtin 目录的所有文件，并概括 edit_file 的核心逻辑。`
+   - 读写/测试：`@deepai 在当前仓库跑一下 go test ./... 并查看当前 git status。`
 
 > 排查建议：绑定或调用异常时，可使用 [Gemini Apps Developer Mode](https://developers.google.com/connected-apps/mcp/dev-mode) 查看实时 JSON-RPC 与 OAuth 事件日志，同时对照本地 `deepai-gemini-app` 终端日志定位（若未跳转到 `/oauth/authorize`，常见原因为 Cloudflare WAF 拦截了 Google 侧请求）。
 
 ## 模式二：本地 Stdio MCP（`deepai-mcp-stdio`）
 
-适用于支持本地 Stdio MCP 的桌面端（如 Gemini 桌面端）或 CLI 客户端，无需公网域名、隧道、OAuth 与 `workspace` 注册表。工具直接接收常规本机路径（绝对路径、`~/` 或相对 `default_dir` 的路径），`bash` 通过可选 `cwd` 参数切换目录。
+适用于支持本地 Stdio MCP 的桌面端（如 Gemini 桌面端）或 CLI 客户端，无需公网域名、隧道与 OAuth。工具直接接收常规本机路径（绝对路径、`~/` 或相对 `default_dir` 的路径），`bash` 通过可选 `cwd` 参数切换目录。
 
 **方式 A：命令行零配置直接启动**
 
@@ -150,7 +155,7 @@ deepai-mcp-stdio --trust-local --dir ~/github.com
 deepai-mcp-stdio --config /path/to/config.yaml
 ```
 
-Stdio 模式下会复用 `default_dir`、`trust_local`、`log.tool_calls_file`、`scrub_secret_envs` 与 `server` 中的输出/上下文参数，不要求配置 `workspaces`、`server.public_base_url` 或 `oauth`（如配置文件里仍保留 `workspaces` 会自动忽略）。
+Stdio 模式下会复用 `default_dir`、`trust_local`、`log.tool_calls_file`、`scrub_secret_envs` 与 `server` 中的输出/上下文参数，不要求配置 `server.public_base_url` 或 `oauth`。
 
 **方式 C：本机常驻 Daemon + 轻量 Stdio 转发（推荐桌面客户端使用）**
 
@@ -220,13 +225,12 @@ launchctl load -w ~/Library/LaunchAgents/com.millken.deepai-mcp-daemon.plist
 完整模板见 [config.example.yaml](config.example.yaml)：
 
 - `server.listen` / `server.public_base_url`：本地监听地址（默认 `127.0.0.1:8443`）与对外 HTTPS 基地址（仅 HTTP 模式必填）。
-- `server.session_idle_ttl` / `server.max_output_bytes` / `server.context_window`：工作区会话空闲回收时间（默认 `30m`）、单次工具输出上限（默认 `50KB`）与上下文窗口大小（默认 `128000`）。
+- `server.max_output_bytes` / `server.context_window`：单次工具输出上限（默认 `50KB`）与上下文窗口大小（默认 `128000`）。
 - `oauth.*`：SQLite 状态库路径（`db_path`）、Token TTL、登录用户名、密码哈希环境变量名（`DEEPAI_MCP_PASSWORD_HASH`）、可选 TOTP 密钥环境变量名（`DEEPAI_MCP_TOTP_SECRET`）以及允许的回调前缀白名单。
 - `trust_local`：布尔值（默认 `false`），仅对 `deepai-mcp-stdio` 生效；设为 `true` 等效于传入 `--trust-local`，HTTP 模式始终忽略该项。
-- `log.tool_calls_file`：可选 JSONL 审计日志路径（支持 `~/` 展开），开启后记录每次外部 MCP 工具调用的工具名、工作区、主体、耗时、输出字节数与错误摘要。
+- `log.tool_calls_file`：可选 JSONL 审计日志路径（支持 `~/` 展开），开启后记录每次外部 MCP 工具调用的工具名、主体、耗时、输出字节数与错误摘要。
 - `scrub_secret_envs`：需要从工具输出中自动脱敏的环境变量名列表。
-- `default_dir`：本地 Stdio 模式的默认工作目录（支持 `~/` 展开，可选，省略时取进程当前目录）。
-- `workspaces.<name>`：远程 HTTP 模式的工作区配置（`root`、`allow_write`、`allow_exec` 和 `deny_paths`）。
+- `default_dir`：相对路径与命令的默认工作目录（支持 `~/` 展开，可选，省略时取进程当前目录）。
 
 ## 开发与测试
 

@@ -1,7 +1,6 @@
 server:
   listen: "127.0.0.1:8443"
   public_base_url: "https://mcp.yourdomain.com"
-  session_idle_ttl: "30m"
   max_output_bytes: 51200
   context_window: 128000
 
@@ -31,16 +30,3 @@ scrub_secret_envs:
   - "DEEPAI_MCP_TOTP_SECRET"
 
 default_dir: ""
-default_workspace: "deepai"
-
-workspaces:
-  deepai:
-    root: "/srv/repos/deepai"
-    allow_write: true
-    allow_exec: true
-    deny_paths:
-      - ".env"
-      - ".env.*"
-      - "*.pem"
-      - "*.key"
-      - ".git/config"

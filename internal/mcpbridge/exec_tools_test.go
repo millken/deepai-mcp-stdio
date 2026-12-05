@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/millken/deepai/pkg/models"
 )
@@ -46,7 +45,7 @@ func TestBashGuardrails(t *testing.T) {
 	}
 }
 
-func TestWorkspaceBashAndGitCommitPush(t *testing.T) {
+func TestGuardedBashAndOutputBounds(t *testing.T) {
 	base := t.TempDir()
 	if resolved, err := filepath.EvalSymlinks(base); err == nil {
 		base = resolved
@@ -82,56 +81,41 @@ func TestWorkspaceBashAndGitCommitPush(t *testing.T) {
 	mustRun(repoDir, "git", "push", "-u", "origin", "main")
 
 	t.Setenv("TEST_EXEC_SECRET", "exec-secret-token-value-123")
-	pool := NewSessionPool(PoolConfig{
-		Workspaces: map[string]WorkspaceConfig{
-			"repo": {
-				Name:       "repo",
-				Root:       repoDir,
-				AllowWrite: true,
-				AllowExec:  true,
-				DenyPaths:  []string{".env"},
-			},
-		},
-		DefaultWS:   "repo",
-		IdleTTL:     time.Minute,
+	sess := NewLocalSession(LocalConfig{
+		DefaultDir:  repoDir,
 		MaxOutBytes: 4096,
 		Scrubber:    NewScrubber([]string{"TEST_EXEC_SECRET"}),
-		ExtraTools:  WorkspaceExecTools,
+		GuardBash:   true,
 	})
 
-	sess, err := pool.Acquire("u1", "repo")
-	if err != nil {
-		t.Fatalf("Acquire: %v", err)
-	}
-
-	// 1. bash runs inside repoDir (not process CWD).
+	// 1. bash runs inside DefaultDir.
 	res, err := sess.Execute(context.Background(), "bash", map[string]any{"command": "pwd"}, false, 64000)
 	if err != nil || res.Status == models.CallStatusFailed || !strings.Contains(res.Content, repoDir) {
 		t.Fatalf("bash pwd failed: err=%v res=%+v", err, res)
 	}
 
-	if err := os.WriteFile(filepath.Join(repoDir, "a.txt"), []byte("v2\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(repoDir, ".env"), []byte("DB_PASS=topsecret\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	// 2. Removed git_status_diff must not be available.
 	if _, err := sess.Execute(context.Background(), "git_status_diff", map[string]any{}, true, 64000); err == nil {
 		t.Fatal("expected git_status_diff to be unavailable")
 	}
 
+	// 3. Guarded bash blocks direct pushes from protected branch main.
 	for _, pushCmd := range []string{"git push", "git push origin HEAD"} {
 		res, err = sess.Execute(context.Background(), "bash", map[string]any{"command": pushCmd}, false, 64000)
 		if err == nil && res.Status != models.CallStatusFailed {
 			t.Fatalf("expected %q on main to be blocked, got %+v", pushCmd, res)
 		}
 	}
+
+	// 4. run_code bash scrubs secrets in Data.
 	rcBash, err := sess.Execute(context.Background(), "run_code", map[string]any{
 		"script": `const r = await tools.bash({command: "echo $TEST_EXEC_SECRET"}); return r.data.stdout.split("").join(" ");`,
 	}, false, 64000)
 	if err != nil || strings.Contains(rcBash.Content, "e x e c - s e c r e t") {
 		t.Fatalf("run_code bash leaked secret via Data: err=%v content=%q", err, rcBash.Content)
 	}
+
+	// 5. Large bash output stays within MaxOutBytes and remains valid JSON.
 	bigBash, err := sess.Execute(context.Background(), "bash", map[string]any{
 		"command": "awk 'BEGIN{for(i=0;i<400;i++) print \"line_with_newlines_and_quotes_\\\"hello\\\"_\" i}'",
 	}, false, 64000)
@@ -143,32 +127,7 @@ func TestWorkspaceBashAndGitCommitPush(t *testing.T) {
 		t.Fatalf("big bash produced invalid JSON: %v\ncontent=%s", err, bigBash.Content)
 	}
 
-	res, err = sess.Execute(context.Background(), "git_commit_push", map[string]any{
-		"branch":  "main",
-		"message": "bad direct push",
-	}, false, 64000)
-	if err == nil && res.Status != models.CallStatusFailed {
-		t.Fatalf("expected protected branch error, got %+v", res)
-	}
-	res, err = sess.Execute(context.Background(), "git_commit_push", map[string]any{
-		"branch":  "feat/bad-stage-dot",
-		"message": "attempt stage dot",
-		"files":   []any{"."},
-	}, false, 64000)
-	if err == nil && res.Status != models.CallStatusFailed {
-		t.Fatalf("expected staging .env via '.' to fail, got %+v", res)
-	}
-
-	// 4. git_commit_push succeeds on feature branch and pushes to bare remote.
-	res, err = sess.Execute(context.Background(), "git_commit_push", map[string]any{
-		"branch":  "feat/update-a",
-		"message": "update a.txt to v2",
-	}, false, 64000)
-	if err != nil || res.Status == models.CallStatusFailed {
-		t.Fatalf("git_commit_push feature branch failed: err=%v res=%+v", err, res)
-	}
-
-	// 5. bash must not be available in read-only mode.
+	// 6. bash must not be available in read-only mode.
 	if _, err := sess.Execute(context.Background(), "bash", map[string]any{"command": "echo hi"}, true, 64000); err == nil {
 		t.Fatal("expected bash to be unavailable on readonly registry")
 	}

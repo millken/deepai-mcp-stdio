@@ -33,7 +33,7 @@ const (
 var unixDaemonWatchInterval = 2 * time.Second
 
 // ServeUnix runs the MCP Streamable HTTP handler on a local Unix domain socket (0600)
-// so a single resident daemon retains SessionPool and ReadTracker state across
+// so a single resident daemon retains LocalSession and ReadTracker state across
 // short-lived stdio proxy processes spawned by desktop MCP hosts.
 func ServeUnix(ctx context.Context, sockPath string, cfg EndpointConfig) error {
 	sockPath = strings.TrimSpace(sockPath)

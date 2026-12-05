@@ -1,32 +1,45 @@
-.PHONY: build build-stdio build-linux install install-stdio install-daemon restart-daemon uninstall-daemon run test vet fmt lint clean
+.PHONY: build build-stdio build-linux build-stdio-linux install install-stdio install-daemon restart-daemon uninstall-daemon run test vet fmt lint clean
 
+HOST_OS := $(shell go env GOOS)
+HOST_ARCH := $(shell go env GOARCH)
+GOOS ?= $(HOST_OS)
+GOARCH ?= $(HOST_ARCH)
+CGO_ENABLED ?= 0
 BINARY := deepai-gemini-app
 STDIO_BINARY := deepai-mcp-stdio
+LINUX_ARCH ?= amd64
 CONFIG ?= config.yaml
 DAEMON_LABEL ?= com.millken.deepai-mcp-daemon
 DAEMON_SOCK ?= $(HOME)/.local/state/deepai/mcp.sock
 DAEMON_CONFIG ?= $(CURDIR)/config.local.yaml
 DAEMON_PLIST ?= $(HOME)/Library/LaunchAgents/$(DAEMON_LABEL).plist
+SYSTEMD_UNIT ?= deepai-mcp-daemon.service
+SYSTEMD_UNIT_PATH ?= $(HOME)/.config/systemd/user/$(SYSTEMD_UNIT)
 
 build:
 	mkdir -p bin
-	go build -o ./bin/$(BINARY) ./cmd/$(BINARY)
+	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -o ./bin/$(BINARY) ./cmd/$(BINARY)
 
 build-stdio:
 	mkdir -p bin
-	go build -o ./bin/$(STDIO_BINARY) ./cmd/$(STDIO_BINARY)
+	CGO_ENABLED=$(CGO_ENABLED) GOOS=$(GOOS) GOARCH=$(GOARCH) go build -o ./bin/$(STDIO_BINARY) ./cmd/$(STDIO_BINARY)
 
 build-linux:
 	mkdir -p bin
-	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o ./bin/$(BINARY)-linux-amd64 ./cmd/$(BINARY)
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(LINUX_ARCH) go build -o ./bin/$(BINARY)-linux-$(LINUX_ARCH) ./cmd/$(BINARY)
+
+build-stdio-linux:
+	mkdir -p bin
+	CGO_ENABLED=0 GOOS=linux GOARCH=$(LINUX_ARCH) go build -o ./bin/$(STDIO_BINARY)-linux-$(LINUX_ARCH) ./cmd/$(STDIO_BINARY)
 
 # install(1) writes a new file and renames it into place rather than
 # overwriting the existing inode, avoiding macOS arm64 ad-hoc code-signature
-# vnode cache SIGKILLs.
+# vnode cache SIGKILLs and Linux ETXTBSY on running binaries.
 install: build
 	mkdir -p ~/.local/bin
 	install -m 755 ./bin/$(BINARY) ~/.local/bin/$(BINARY)
 
+ifeq ($(HOST_OS),darwin)
 install-stdio: build-stdio
 	mkdir -p ~/.local/bin
 	install -m 755 ./bin/$(STDIO_BINARY) ~/.local/bin/$(STDIO_BINARY)
@@ -85,6 +98,58 @@ restart-daemon:
 uninstall-daemon:
 	-launchctl bootout "gui/$$(id -u)/$(DAEMON_LABEL)" >/dev/null 2>&1
 	rm -f "$(DAEMON_PLIST)"
+else ifeq ($(HOST_OS),linux)
+install-stdio: build-stdio
+	mkdir -p ~/.local/bin
+	install -m 755 ./bin/$(STDIO_BINARY) ~/.local/bin/$(STDIO_BINARY)
+	@if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "$(SYSTEMD_UNIT)" 2>/dev/null; then \
+		systemctl --user restart "$(SYSTEMD_UNIT)"; \
+	fi
+
+install-daemon: build-stdio
+	mkdir -p ~/.local/bin "$(dir $(SYSTEMD_UNIT_PATH))" "$(dir $(DAEMON_SOCK))"
+	install -m 755 ./bin/$(STDIO_BINARY) ~/.local/bin/$(STDIO_BINARY)
+	printf '%s\n' \
+		'[Unit]' \
+		'Description=DeepAI Local MCP Unix Socket Daemon' \
+		'After=default.target' \
+		'' \
+		'[Service]' \
+		'Type=simple' \
+		'WorkingDirectory=$(HOME)' \
+		'ExecStart=$(HOME)/.local/bin/$(STDIO_BINARY) --listen-unix $(DAEMON_SOCK) --config $(DAEMON_CONFIG)' \
+		'Environment="PATH=$(HOME)/.local/bin:/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin"' \
+		'Restart=always' \
+		'RestartSec=2' \
+		'' \
+		'[Install]' \
+		'WantedBy=default.target' > "$(SYSTEMD_UNIT_PATH)"
+	systemctl --user daemon-reload
+	systemctl --user enable "$(SYSTEMD_UNIT)"
+	systemctl --user restart "$(SYSTEMD_UNIT)"
+
+restart-daemon:
+	@if [ -f "$(SYSTEMD_UNIT_PATH)" ]; then \
+		systemctl --user daemon-reload; \
+		systemctl --user restart "$(SYSTEMD_UNIT)"; \
+	else \
+		echo "systemd user unit not found: $(SYSTEMD_UNIT_PATH) (run 'make install-daemon' first)" >&2; \
+		exit 1; \
+	fi
+
+uninstall-daemon:
+	-systemctl --user disable --now "$(SYSTEMD_UNIT)" >/dev/null 2>&1
+	rm -f "$(SYSTEMD_UNIT_PATH)"
+	-systemctl --user daemon-reload >/dev/null 2>&1
+else
+install-stdio: build-stdio
+	mkdir -p ~/.local/bin
+	install -m 755 ./bin/$(STDIO_BINARY) ~/.local/bin/$(STDIO_BINARY)
+
+install-daemon restart-daemon uninstall-daemon:
+	@echo "Daemon targets are only supported on macOS (launchd) and Linux (systemd --user); got $(HOST_OS)" >&2
+	@exit 1
+endif
 
 run:
 	go run ./cmd/$(BINARY) serve --config $(CONFIG)

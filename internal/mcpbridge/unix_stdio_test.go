@@ -25,7 +25,7 @@ func newShortSocketPath(t *testing.T) string {
 	return filepath.Join(dir, "mcp.sock")
 }
 
-func startTestUnixDaemon(t *testing.T, pool *SessionPool, trustLocal bool) string {
+func startTestUnixDaemon(t *testing.T, sess *LocalSession, trustLocal bool) string {
 	t.Helper()
 	sockPath := newShortSocketPath(t)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -37,7 +37,7 @@ func startTestUnixDaemon(t *testing.T, pool *SessionPool, trustLocal bool) strin
 			Version:    "0.1.0",
 			TrustLocal: trustLocal,
 			DefaultSub: "local",
-			Pool:       pool,
+			Local:      sess,
 		})
 	}()
 
@@ -90,8 +90,8 @@ func runStdioSession(t *testing.T, sockPath string, requests []map[string]any) [
 }
 
 func TestUnixDaemonPersistsReadTrackerAcrossStdioRestarts(t *testing.T) {
-	pool, dir := setupTestPool(t)
-	sockPath := startTestUnixDaemon(t, pool, true)
+	sess, dir := setupTestSession(t)
+	sockPath := startTestUnixDaemon(t, sess, true)
 
 	fi, err := os.Lstat(sockPath)
 	if err != nil {
@@ -142,7 +142,7 @@ func TestUnixDaemonPersistsReadTrackerAcrossStdioRestarts(t *testing.T) {
 	}
 
 	// Stdio process #2: fresh connection calls edit_file WITHOUT re-reading hello.txt;
-	// succeeds because ReadTracker state lives in the resident daemon's SessionPool.
+	// succeeds because ReadTracker state lives in the resident daemon's LocalSession.
 	resps2 := runStdioSession(t, sockPath, []map[string]any{
 		{
 			"jsonrpc": "2.0",
@@ -189,8 +189,8 @@ func TestUnixDaemonPersistsReadTrackerAcrossStdioRestarts(t *testing.T) {
 }
 
 func TestUnixStdioLargePayloadAndConcurrentCalls(t *testing.T) {
-	pool, dir := setupTestPool(t)
-	sockPath := startTestUnixDaemon(t, pool, true)
+	sess, dir := setupTestSession(t)
+	sockPath := startTestUnixDaemon(t, sess, true)
 
 	// 1. Payload > 64 KiB (exceeds Go bufio.Scanner default MaxScanTokenSize).
 	largeContent := strings.Repeat("0123456789abcdef", 8*1024) // 128 KiB
@@ -248,13 +248,13 @@ func TestUnixStdioLargePayloadAndConcurrentCalls(t *testing.T) {
 }
 
 func TestServeUnixSocketSafetyAndStaleRecovery(t *testing.T) {
-	pool, _ := setupTestPool(t)
-	liveSock := startTestUnixDaemon(t, pool, false)
+	sess, _ := setupTestSession(t)
+	liveSock := startTestUnixDaemon(t, sess, false)
 
 	// 1. Second ServeUnix against a live daemon socket must fail without unlinking it.
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	err := ServeUnix(ctx, liveSock, EndpointConfig{ServerName: "dup", Version: "0.1.0", Pool: pool})
+	err := ServeUnix(ctx, liveSock, EndpointConfig{ServerName: "dup", Version: "0.1.0", Local: sess})
 	if err == nil || !strings.Contains(err.Error(), "already listening") {
 		t.Fatalf("expected 'already listening' error, got: %v", err)
 	}
@@ -267,7 +267,7 @@ func TestServeUnixSocketSafetyAndStaleRecovery(t *testing.T) {
 	if err := os.WriteFile(regFile, []byte("keep: true\n"), 0o600); err != nil {
 		t.Fatalf("write keep.yaml: %v", err)
 	}
-	err = ServeUnix(ctx, regFile, EndpointConfig{ServerName: "bad", Version: "0.1.0", Pool: pool})
+	err = ServeUnix(ctx, regFile, EndpointConfig{ServerName: "bad", Version: "0.1.0", Local: sess})
 	if err == nil || !strings.Contains(err.Error(), "non-socket") {
 		t.Fatalf("expected non-socket error, got: %v", err)
 	}
@@ -290,7 +290,7 @@ func TestServeUnixSocketSafetyAndStaleRecovery(t *testing.T) {
 		doneCh <- ServeUnix(staleCtx, staleSock, EndpointConfig{
 			ServerName: "recovered",
 			Version:    "0.1.0",
-			Pool:       pool,
+			Local:      sess,
 		})
 	}()
 	if err := waitUnixDaemonReady(staleCtx, staleSock); err != nil {

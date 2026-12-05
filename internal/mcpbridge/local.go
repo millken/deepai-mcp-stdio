@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/millken/deepai-gemini-app/internal/config"
@@ -20,17 +21,20 @@ type LocalConfig struct {
 	DefaultDir  string
 	MaxOutBytes int
 	Scrubber    *Scrubber
+	GuardBash   bool
 }
 
-// LocalSession executes bridged tools directly against local filesystem paths without
-// workspace isolation, deny_paths, or command guardrails.
+// LocalSession executes bridged tools directly against filesystem paths
+// with per-repository ReadTracker isolation and secret scrubbing.
 type LocalSession struct {
-	defaultDir  string
-	readTracker *tools.ReadTracker
-	readOnlyReg *tools.Registry
-	fullReg     *tools.Registry
-	scrubber    *Scrubber
-	maxOutBytes int
+	defaultDir   string
+	trackerMu    sync.Mutex
+	readTrackers map[string]*tools.ReadTracker
+	readOnlyReg  *tools.Registry
+	fullReg      *tools.Registry
+	scrubber     *Scrubber
+	maxOutBytes  int
+	guardBash    bool
 }
 
 func NewLocalSession(cfg LocalConfig) *LocalSession {
@@ -49,14 +53,56 @@ func NewLocalSession(cfg LocalConfig) *LocalSession {
 		cfg.MaxOutBytes = 50 * 1024
 	}
 	s := &LocalSession{
-		defaultDir:  dir,
-		readTracker: tools.NewReadTracker(),
-		scrubber:    cfg.Scrubber,
-		maxOutBytes: cfg.MaxOutBytes,
+		defaultDir:   dir,
+		readTrackers: make(map[string]*tools.ReadTracker),
+		scrubber:     cfg.Scrubber,
+		maxOutBytes:  cfg.MaxOutBytes,
+		guardBash:    cfg.GuardBash,
 	}
 	s.readOnlyReg = s.buildRegistry(true)
 	s.fullReg = s.buildRegistry(false)
 	return s
+}
+
+func (s *LocalSession) trackerForScope(scope string) *tools.ReadTracker {
+	s.trackerMu.Lock()
+	defer s.trackerMu.Unlock()
+	if tr, ok := s.readTrackers[scope]; ok {
+		return tr
+	}
+	tr := tools.NewReadTracker()
+	s.readTrackers[scope] = tr
+	return tr
+}
+
+func (s *LocalSession) trackerForPath(path string) *tools.ReadTracker {
+	return s.trackerForScope(localTrackerScope(path))
+}
+
+func (s *LocalSession) noteGitRewrite(dir, cmdStr string, exitCode int) {
+	scopes := gitRewriteScopes(dir, cmdStr)
+	if len(scopes) > 0 {
+		for _, sc := range scopes {
+			s.trackerForScope(sc).NoteGitRewrite()
+		}
+		return
+	}
+	if exitCode != 0 {
+		return
+	}
+	// Fallback when a git rewrite succeeded via an unresolvable path (e.g. shell variable):
+	// invalidate git-repo trackers while preserving non-git file trackers.
+	s.trackerMu.Lock()
+	trackers := make([]*tools.ReadTracker, 0, len(s.readTrackers))
+	for sc, tr := range s.readTrackers {
+		if sc != "" {
+			trackers = append(trackers, tr)
+		}
+	}
+	s.trackerMu.Unlock()
+	for _, tr := range trackers {
+		tr.NoteGitRewrite()
+	}
 }
 
 func (s *LocalSession) DefaultDir() string {
@@ -67,7 +113,7 @@ func (s *LocalSession) DefaultDir() string {
 func LocalCatalogTools() []models.Tool {
 	out := make([]models.Tool, 0, len(DefaultCatalogTools())+1)
 	out = append(out, DefaultCatalogTools()...)
-	out = append(out, localBashTool(""))
+	out = append(out, localBashTool("", false, nil))
 	return out
 }
 
@@ -79,15 +125,15 @@ func (s *LocalSession) buildRegistry(readOnly bool) *tools.Registry {
 		builtin.GrepTool(),
 		builtin.CodeMapTool(),
 	} {
-		_ = reg.Register(wrapToolForLocal(t, s.defaultDir, s.scrubber, s.maxOutBytes))
+		_ = reg.Register(wrapToolForLocal(t, s))
 	}
 	if !readOnly {
 		for _, t := range []models.Tool{
 			builtin.WriteFileTool(),
 			builtin.EditFileTool(),
-			localBashTool(s.defaultDir),
+			localBashTool(s.defaultDir, s.guardBash, s.noteGitRewrite),
 		} {
-			_ = reg.Register(wrapToolForLocal(t, s.defaultDir, s.scrubber, s.maxOutBytes))
+			_ = reg.Register(wrapToolForLocal(t, s))
 		}
 	}
 	return reg
@@ -99,7 +145,6 @@ func (s *LocalSession) Execute(ctx context.Context, toolName string, args map[st
 		reg = s.readOnlyReg
 	}
 
-	ctx = tools.WithReadTracker(ctx, s.readTracker)
 	ctx = tools.WithContextWindow(ctx, contextWindow)
 	ctx = tools.WithDispatch(ctx, &tools.Dispatch{
 		Registry:       reg,
@@ -126,7 +171,7 @@ func (s *LocalSession) Execute(ctx context.Context, toolName string, args map[st
 	return res, err
 }
 
-func wrapToolForLocal(base models.Tool, defaultDir string, scrubber *Scrubber, maxOutBytes int) models.Tool {
+func wrapToolForLocal(base models.Tool, s *LocalSession) models.Tool {
 	wrapped := base
 	origHandler := base.Handler
 
@@ -135,7 +180,7 @@ func wrapToolForLocal(base models.Tool, defaultDir string, scrubber *Scrubber, m
 		if args == nil {
 			args = map[string]any{}
 		}
-		if err := rewriteLocalPaths(call.Name, args, defaultDir); err != nil {
+		if err := rewriteLocalPaths(call.Name, args, s.defaultDir); err != nil {
 			return models.ToolResult{
 				CallID:   call.ID,
 				ToolName: call.Name,
@@ -143,9 +188,15 @@ func wrapToolForLocal(base models.Tool, defaultDir string, scrubber *Scrubber, m
 				Error:    err.Error(),
 			}, err
 		}
+		switch call.Name {
+		case "read_file", "write_file", "edit_file":
+			if targetPath, _ := firstStringArg(args, "path", "file_path", "filePath"); targetPath != "" {
+				ctx = tools.WithReadTracker(ctx, s.trackerForPath(targetPath))
+			}
+		}
 		call.Arguments = args
 		res, err := origHandler(ctx, call)
-		finalizeToolResult(call.Name, &res, scrubber, maxOutBytes)
+		finalizeToolResult(call.Name, &res, s.scrubber, s.maxOutBytes)
 		return res, err
 	}
 	return wrapped
@@ -194,7 +245,7 @@ func resolveLocalPath(baseDir, raw string) string {
 	return filepath.Clean(p)
 }
 
-func localBashTool(defaultDir string) models.Tool {
+func localBashTool(defaultDir string, guardBash bool, onGitRewrite func(dir, cmdStr string, exitCode int)) models.Tool {
 	return models.Tool{
 		Name:        "bash",
 		Description: "Run a shell command in cwd (default: configured default_dir; supports ~/ expansion; default timeout 16s, max 60s; desktop MCP clients often cancel around 20s, so prefer targeted test filters or redirect long builds to a log file). Returns JSON {stdout, stderr, exit_code}.",
@@ -218,7 +269,123 @@ func localBashTool(defaultDir string) models.Tool {
 			if rawCWD, _ := call.Arguments["cwd"].(string); strings.TrimSpace(rawCWD) != "" {
 				dir = resolveLocalPath(defaultDir, rawCWD)
 			}
-			return execBashCall(ctx, call, dir, cmdStr), nil
+			if guardBash {
+				if reason := checkBashCommand(cmdStr); reason != "" {
+					return failedToolResult(call, "command blocked by guardrail: "+reason), nil
+				}
+				if reason := checkBashGitPushInDir(ctx, dir, cmdStr); reason != "" {
+					return failedToolResult(call, "command blocked by guardrail: "+reason), nil
+				}
+			}
+			res := execBashCall(ctx, call, dir, cmdStr)
+			if onGitRewrite != nil && likelyGitRewrite(cmdStr) {
+				exitCode := -1
+				if ec, ok := res.Data["exit_code"].(int); ok {
+					exitCode = ec
+				}
+				onGitRewrite(dir, cmdStr, exitCode)
+			}
+			return res, nil
 		},
 	}
+}
+
+func localTrackerScope(path string) string {
+	p := filepath.Clean(path)
+	if p == "" || p == "." {
+		return ""
+	}
+	dir := p
+	if fi, err := os.Stat(p); err != nil || !fi.IsDir() {
+		dir = filepath.Dir(p)
+	}
+	for {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			if resolved, rerr := filepath.EvalSymlinks(dir); rerr == nil {
+				return filepath.Clean(resolved)
+			}
+			return filepath.Clean(dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return ""
+		}
+		dir = parent
+	}
+}
+
+func gitRewriteScopes(dir, cmdStr string) []string {
+	curDir := dir
+	seen := make(map[string]struct{})
+	var scopes []string
+	addScope := func(target string) {
+		if sc := localTrackerScope(target); sc != "" {
+			if _, ok := seen[sc]; !ok {
+				seen[sc] = struct{}{}
+				scopes = append(scopes, sc)
+			}
+		}
+	}
+
+	for _, seg := range strings.FieldsFunc(cmdStr, func(r rune) bool {
+		return r == '\n' || r == ';' || r == '|' || r == '&'
+	}) {
+		fields := strings.Fields(seg)
+		if len(fields) == 0 {
+			continue
+		}
+		if fields[0] == "cd" && len(fields) >= 2 {
+			target := stripShellQuotes(fields[1])
+			if target != "" && target != "-" && !strings.ContainsAny(target, "$`") {
+				curDir = resolveLocalPath(curDir, target)
+			}
+			continue
+		}
+		for i, f := range fields {
+			if f != "git" || i+1 >= len(fields) {
+				continue
+			}
+			targetDir := curDir
+			sub := ""
+			for j := i + 1; j < len(fields); j++ {
+				arg := fields[j]
+				if arg == "-C" && j+1 < len(fields) {
+					cDir := stripShellQuotes(fields[j+1])
+					if cDir != "" && !strings.ContainsAny(cDir, "$`") {
+						targetDir = resolveLocalPath(targetDir, cDir)
+					}
+					j++
+					continue
+				}
+				if strings.HasPrefix(arg, "-C") && len(arg) > 2 {
+					cDir := stripShellQuotes(arg[2:])
+					if cDir != "" && !strings.ContainsAny(cDir, "$`") {
+						targetDir = resolveLocalPath(targetDir, cDir)
+					}
+					continue
+				}
+				if gitFlagsWithValue[arg] && j+1 < len(fields) {
+					j++
+					continue
+				}
+				if strings.HasPrefix(arg, "-") {
+					continue
+				}
+				sub = arg
+				break
+			}
+			if gitRewriteSubs[sub] {
+				addScope(targetDir)
+			}
+		}
+	}
+	return scopes
+}
+
+func stripShellQuotes(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 2 && ((s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'')) {
+		return s[1 : len(s)-1]
+	}
+	return s
 }

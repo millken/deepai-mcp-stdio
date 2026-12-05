@@ -3,12 +3,15 @@ package mcpbridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/millken/deepai-gemini-app/internal/config"
+	"github.com/millken/deepai/pkg/tools"
 )
 
 func TestLocalSessionDirectPathsAndNoGuardrails(t *testing.T) {
@@ -148,19 +151,21 @@ func TestLocalUnixDaemonSchemaAndPersistence(t *testing.T) {
 	}
 }
 
-func TestConfigLoadForStdioWithoutWorkspaces(t *testing.T) {
+func TestConfigLoadHTTPAndStdio(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "local.yaml")
-	raw := "trust_local: true\ndefault_dir: " + dir + "\n"
+	raw := "server:\n  public_base_url: https://mcp.example.com\ntrust_local: true\ndefault_dir: " + dir + "\n"
 	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
 		t.Fatalf("write config: %v", err)
 	}
-	cfg, err := config.LoadForStdio(cfgPath)
-	if err != nil {
-		t.Fatalf("LoadForStdio failed without workspaces: %v", err)
-	}
-	if !cfg.TrustLocal || cfg.DefaultDir == "" {
-		t.Fatalf("unexpected config: %+v", cfg)
+	for _, loadFn := range []func(string) (*config.Config, error){config.LoadForStdio, config.Load} {
+		cfg, err := loadFn(cfgPath)
+		if err != nil {
+			t.Fatalf("load config failed: %v", err)
+		}
+		if !cfg.TrustLocal || cfg.DefaultDir == "" {
+			t.Fatalf("unexpected config: %+v", cfg)
+		}
 	}
 }
 
@@ -197,4 +202,116 @@ func TestLocalArgAliases(t *testing.T) {
 	if err != nil || !strings.Contains(res.Content, target) {
 		t.Fatalf("glob with cwd alias failed: err=%v status=%v content=%q error=%q", err, res.Status, res.Content, res.Error)
 	}
+}
+
+func TestLocalReadTrackerIsolatedPerGitRepo(t *testing.T) {
+	base := t.TempDir()
+	repoA := filepath.Join(base, "repoA")
+	repoB := filepath.Join(base, "repoB")
+	outsideDir := filepath.Join(base, "plain")
+
+	initRepo := func(dir, fileName, content string) string {
+		t.Helper()
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		run := func(args ...string) {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, string(out))
+			}
+		}
+		run("init", "-b", "main")
+		run("config", "user.email", "test@example.com")
+		run("config", "user.name", "Test")
+		p := filepath.Join(dir, fileName)
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run("add", fileName)
+		run("commit", "-m", "init")
+		return p
+	}
+
+	fileA := initRepo(repoA, "a.txt", "a1\n")
+	fileB := initRepo(repoB, "b.txt", "b1\n")
+	if err := os.MkdirAll(outsideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	plainFile := filepath.Join(outsideDir, "plain.txt")
+	if err := os.WriteFile(plainFile, []byte("p1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sess := NewLocalSession(LocalConfig{DefaultDir: base})
+
+	if sess.trackerForPath(fileA) == sess.trackerForPath(fileB) {
+		t.Fatal("expected distinct ReadTrackers for repoA and repoB")
+	}
+	if sess.trackerForPath(fileA) == sess.trackerForPath(plainFile) {
+		t.Fatal("expected distinct ReadTrackers for repoA and non-git plain dir")
+	}
+
+	// Modify fileA locally, then read fileA, fileB, and plainFile.
+	if err := os.WriteFile(fileA, []byte("a1-dirty\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{fileA, fileB, plainFile} {
+		if _, err := sess.Execute(context.Background(), "read_file", map[string]any{"path": p}, false, 128000); err != nil {
+			t.Fatalf("read_file %s: %v", p, err)
+		}
+	}
+
+	// 1. git checkout in repoA reverts fileA and marks LikelyGitRewrite ONLY on repoA's tracker.
+	if _, err := sess.Execute(context.Background(), "bash", map[string]any{
+		"cwd":     repoA,
+		"command": "git checkout -- a.txt",
+	}, false, 128000); err != nil {
+		t.Fatalf("bash git checkout in repoA: %v", err)
+	}
+
+	assertStale := func(path string, wantGitRewrite bool) {
+		t.Helper()
+		err := sess.trackerForPath(path).CheckEdit(path)
+		var stale *tools.StaleReadError
+		if !errors.As(err, &stale) {
+			t.Fatalf("CheckEdit(%s) = %v, want *tools.StaleReadError", path, err)
+		}
+		if stale.LikelyGitRewrite != wantGitRewrite {
+			t.Fatalf("CheckEdit(%s) LikelyGitRewrite = %v, want %v", path, stale.LikelyGitRewrite, wantGitRewrite)
+		}
+	}
+
+	assertStale(fileA, true)
+
+	// External edits to fileB and plainFile must NOT inherit repoA's gitRewriteAt flag.
+	if err := os.WriteFile(fileB, []byte("b1-external\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(plainFile, []byte("p1-external\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertStale(fileB, false)
+	assertStale(plainFile, false)
+
+	// 2. Re-read fileA and fileB, then run `git -C repoB checkout -- b.txt` from non-git base dir.
+	for _, p := range []string{fileA, fileB} {
+		if _, err := sess.Execute(context.Background(), "read_file", map[string]any{"path": p}, false, 128000); err != nil {
+			t.Fatalf("re-read %s: %v", p, err)
+		}
+	}
+	if _, err := sess.Execute(context.Background(), "bash", map[string]any{
+		"cwd":     base,
+		"command": "git -C repoB checkout -- b.txt",
+	}, false, 128000); err != nil {
+		t.Fatalf("bash git -C repoB checkout: %v", err)
+	}
+	assertStale(fileB, true)
+
+	// External edit to fileA after re-reading must NOT inherit repoB's git -C checkout.
+	if err := os.WriteFile(fileA, []byte("a1-external\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertStale(fileA, false)
 }

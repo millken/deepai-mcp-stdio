@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"syscall"
@@ -27,60 +26,6 @@ const (
 	maxCaptureTail     = 1 << 20
 )
 
-// ExecCatalogTools returns tool definitions for MCP schema registration.
-func ExecCatalogTools() []models.Tool {
-	dummy := WorkspaceConfig{}
-	return []models.Tool{
-		workspaceBashTool(dummy),
-		gitCommitPushTool(dummy),
-		prCreateTool(dummy),
-	}
-}
-
-// WorkspaceExecTools is passed to PoolConfig.ExtraTools to bind execution tools to ws.Root.
-func WorkspaceExecTools(ws WorkspaceConfig, readOnly bool) []models.Tool {
-	if readOnly || !ws.AllowExec {
-		return nil
-	}
-	out := []models.Tool{workspaceBashTool(ws)}
-	if ws.AllowWrite {
-		out = append(out, gitCommitPushTool(ws), prCreateTool(ws))
-	}
-	return out
-}
-
-func workspaceBashTool(ws WorkspaceConfig) models.Tool {
-	return models.Tool{
-		Name:        "bash",
-		Description: "Run a bounded shell command inside the workspace root (default timeout 16s, max 60s; desktop MCP clients often cancel around 20s, so prefer targeted test filters or redirect long builds to a log file). Destructive commands, sudo, pipe-to-shell, force-push, and direct pushes to protected branches are blocked. Returns JSON {stdout, stderr, exit_code}.",
-		Groups:      []string{"ops"},
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"command": map[string]any{"type": "string", "description": "Shell command to execute inside workspace root"},
-				"timeout": map[string]any{"type": "number", "description": "Timeout in seconds (default 16, max 60)"},
-			},
-			"required": []any{"command"},
-		},
-		Handler: func(ctx context.Context, call models.ToolCall) (models.ToolResult, error) {
-			if !ws.AllowExec {
-				return failedToolResult(call, "bash is disabled for this workspace"), nil
-			}
-			cmdStr, _ := firstStringArg(call.Arguments, "command", "CommandLine")
-			if cmdStr == "" {
-				return failedToolResult(call, "command is required"), nil
-			}
-			if reason := checkBashCommand(cmdStr); reason != "" {
-				return failedToolResult(call, "command blocked by guardrail: "+reason), nil
-			}
-			if reason := checkBashGitPushInDir(ctx, ws.Root, cmdStr); reason != "" {
-				return failedToolResult(call, "command blocked by guardrail: "+reason), nil
-			}
-			return execBashCall(ctx, call, ws.Root, cmdStr), nil
-		},
-	}
-}
-
 func execBashCall(ctx context.Context, call models.ToolCall, dir, cmdStr string) models.ToolResult {
 	timeout := defaultBashTimeout
 	if t, ok := call.Arguments["timeout"].(float64); ok && t > 0 {
@@ -93,7 +38,9 @@ func execBashCall(ctx context.Context, call models.ToolCall, dir, cmdStr string)
 	}
 
 	if likelyGitRewrite(cmdStr) {
-		tools.ReadTrackerFromContext(ctx).NoteGitRewrite()
+		if rt := tools.ReadTrackerFromContext(ctx); rt != nil {
+			rt.NoteGitRewrite()
+		}
 	}
 
 	if len(stdout)+len(stderr) > bashOutputCap {
@@ -121,176 +68,6 @@ func execBashCall(ctx context.Context, call models.ToolCall, dir, cmdStr string)
 		res.Error = fmt.Sprintf("command timed out after %s (partial output in stdout/stderr): %s", timeout, string(raw))
 	}
 	return res
-}
-
-var validRemoteRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
-
-func gitCommitPushTool(ws WorkspaceConfig) models.Tool {
-	return models.Tool{
-		Name:        "git_commit_push",
-		Description: "Create/switch to a non-protected feature branch, stage changes, commit, and push to remote without --force. Refuses main/master/release/*/prod.",
-		Groups:      []string{"git"},
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"branch":  map[string]any{"type": "string", "description": "Target feature branch name (cannot be main/master/release/*)"},
-				"message": map[string]any{"type": "string", "description": "Git commit message"},
-				"files": map[string]any{
-					"type":        "array",
-					"items":       map[string]any{"type": "string"},
-					"description": "Relative paths to stage; if omitted, runs `git add -u` (tracked modified files only)",
-				},
-				"remote": map[string]any{"type": "string", "description": "Git remote name (default: origin)"},
-			},
-			"required": []any{"branch", "message"},
-		},
-		Handler: func(ctx context.Context, call models.ToolCall) (models.ToolResult, error) {
-			if !ws.AllowWrite || !ws.AllowExec {
-				return failedToolResult(call, "git_commit_push requires allow_write and allow_exec"), nil
-			}
-			branch := strings.TrimSpace(stringArg(call.Arguments, "branch"))
-			message := strings.TrimSpace(stringArg(call.Arguments, "message"))
-			remote := strings.TrimSpace(stringArg(call.Arguments, "remote"))
-			if remote == "" {
-				remote = "origin"
-			}
-			if branch == "" || message == "" {
-				return failedToolResult(call, "branch and message are required"), nil
-			}
-			if strings.HasPrefix(branch, "-") || isProtectedBranch(branch) {
-				return failedToolResult(call, fmt.Sprintf("branch %q is protected or invalid; use a feature branch", branch)), nil
-			}
-			if !validRemoteRe.MatchString(remote) {
-				return failedToolResult(call, fmt.Sprintf("invalid remote name %q", remote)), nil
-			}
-			if _, err := runCmdInDir(ctx, ws.Root, 10*time.Second, "git", "check-ref-format", "--branch", branch); err != nil {
-				return failedToolResult(call, fmt.Sprintf("invalid branch name %q: %v", branch, err)), nil
-			}
-
-			curBranch, err := currentGitBranch(ctx, ws.Root)
-			if err != nil {
-				return failedToolResult(call, err.Error()), nil
-			}
-			if curBranch != branch {
-				if _, err := runCmdInDir(ctx, ws.Root, 15*time.Second, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch); err == nil {
-					if _, err := runCmdInDir(ctx, ws.Root, 15*time.Second, "git", "checkout", branch); err != nil {
-						return failedToolResult(call, err.Error()), nil
-					}
-				} else {
-					if _, err := runCmdInDir(ctx, ws.Root, 15*time.Second, "git", "checkout", "-b", branch); err != nil {
-						return failedToolResult(call, err.Error()), nil
-					}
-				}
-				tools.ReadTrackerFromContext(ctx).NoteGitRewrite()
-			}
-
-			if rawFiles, ok := call.Arguments["files"].([]any); ok && len(rawFiles) > 0 {
-				stageArgs := []string{"add", "--"}
-				for _, item := range rawFiles {
-					f, _ := item.(string)
-					if strings.TrimSpace(f) == "" {
-						return failedToolResult(call, "file path cannot be empty"), nil
-					}
-					abs, rerr := resolveInsideRoot(ws.Root, f, ws.DenyPaths)
-					if rerr != nil {
-						return failedToolResult(call, rerr.Error()), nil
-					}
-					rel, _ := filepath.Rel(ws.Root, abs)
-					stageArgs = append(stageArgs, rel)
-				}
-				if _, err := runCmdInDir(ctx, ws.Root, 15*time.Second, "git", stageArgs...); err != nil {
-					return failedToolResult(call, err.Error()), nil
-				}
-			} else {
-				if _, err := runCmdInDir(ctx, ws.Root, 15*time.Second, "git", "add", "-u"); err != nil {
-					return failedToolResult(call, err.Error()), nil
-				}
-			}
-
-			if len(ws.DenyPaths) > 0 {
-				stagedOut, err := runCmdInDir(ctx, ws.Root, 10*time.Second, "git", "diff", "--cached", "--name-only")
-				if err != nil {
-					return failedToolResult(call, err.Error()), nil
-				}
-				for _, p := range strings.Split(stagedOut, "\n") {
-					p = strings.Trim(strings.TrimSpace(p), "\"")
-					if p != "" && isDeniedPath(ws.Root, p, ws.DenyPaths) {
-						_, _ = runCmdInDir(ctx, ws.Root, 10*time.Second, "git", "reset", "-q")
-						return failedToolResult(call, fmt.Sprintf("access to %q is denied by workspace policy", p)), nil
-					}
-				}
-			}
-
-			commitOut, err := runCmdInDir(ctx, ws.Root, 20*time.Second, "git", "commit", "-m", message)
-			if err != nil {
-				return failedToolResult(call, err.Error()), nil
-			}
-
-			pushOut, err := runCmdInDir(ctx, ws.Root, 45*time.Second, "git", "push", "-u", remote, branch)
-			if err != nil {
-				return failedToolResult(call, err.Error()), nil
-			}
-
-			return models.ToolResult{
-				CallID:   call.ID,
-				ToolName: call.Name,
-				Content:  strings.TrimSpace(commitOut) + "\n" + strings.TrimSpace(pushOut),
-			}, nil
-		},
-	}
-}
-
-func prCreateTool(ws WorkspaceConfig) models.Tool {
-	return models.Tool{
-		Name:        "pr_create",
-		Description: "Create a GitHub Pull Request for the current feature branch using `gh pr create`. Refuses to create a PR from protected branches or detached HEAD.",
-		Groups:      []string{"git"},
-		InputSchema: map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"title": map[string]any{"type": "string", "description": "Pull request title"},
-				"body":  map[string]any{"type": "string", "description": "Pull request markdown description"},
-				"base":  map[string]any{"type": "string", "description": "Target base branch (default: main)"},
-				"draft": map[string]any{"type": "boolean", "description": "Create as draft PR (default: false)"},
-			},
-			"required": []any{"title", "body"},
-		},
-		Handler: func(ctx context.Context, call models.ToolCall) (models.ToolResult, error) {
-			if !ws.AllowWrite || !ws.AllowExec {
-				return failedToolResult(call, "pr_create requires allow_write and allow_exec"), nil
-			}
-			title := strings.TrimSpace(stringArg(call.Arguments, "title"))
-			body := strings.TrimSpace(stringArg(call.Arguments, "body"))
-			base := strings.TrimSpace(stringArg(call.Arguments, "base"))
-			if base == "" {
-				base = "main"
-			}
-			if title == "" || body == "" {
-				return failedToolResult(call, "title and body are required"), nil
-			}
-			if strings.HasPrefix(base, "-") {
-				return failedToolResult(call, "invalid base branch"), nil
-			}
-
-			curBranch, err := currentGitBranch(ctx, ws.Root)
-			if err != nil {
-				return failedToolResult(call, err.Error()), nil
-			}
-			if curBranch == "HEAD" || isProtectedBranch(curBranch) {
-				return failedToolResult(call, fmt.Sprintf("refusing to create PR from %q; switch to a feature branch first", curBranch)), nil
-			}
-
-			args := []string{"pr", "create", "--title", title, "--body", body, "--base", base}
-			if draft, _ := call.Arguments["draft"].(bool); draft {
-				args = append(args, "--draft")
-			}
-			out, err := runCmdInDir(ctx, ws.Root, 45*time.Second, "gh", args...)
-			if err != nil {
-				return failedToolResult(call, err.Error()), nil
-			}
-			return models.ToolResult{CallID: call.ID, ToolName: call.Name, Content: strings.TrimSpace(out)}, nil
-		},
-	}
 }
 
 var blockedBashPatterns = []struct {
@@ -378,6 +155,11 @@ var gitRewriteSubs = map[string]bool{
 	"cherry-pick": true, "revert": true, "apply": true, "am": true, "pull": true,
 }
 
+var gitFlagsWithValue = map[string]bool{
+	"-C": true, "-c": true, "--git-dir": true, "--work-tree": true,
+	"--namespace": true, "--super-prefix": true, "--config-env": true,
+}
+
 func likelyGitRewrite(cmd string) bool {
 	for _, seg := range strings.FieldsFunc(cmd, func(r rune) bool {
 		return r == '\n' || r == ';' || r == '|' || r == '&'
@@ -385,7 +167,12 @@ func likelyGitRewrite(cmd string) bool {
 		fields := strings.Fields(seg)
 		for i, f := range fields {
 			if f == "git" && i+1 < len(fields) {
-				for _, next := range fields[i+1:] {
+				for j := i + 1; j < len(fields); j++ {
+					next := fields[j]
+					if gitFlagsWithValue[next] && j+1 < len(fields) {
+						j++
+						continue
+					}
 					if strings.HasPrefix(next, "-") {
 						continue
 					}
@@ -537,9 +324,4 @@ func failedToolResult(call models.ToolCall, msg string) models.ToolResult {
 		Status:   models.CallStatusFailed,
 		Error:    msg,
 	}
-}
-
-func stringArg(args map[string]any, key string) string {
-	s, _ := args[key].(string)
-	return s
 }

@@ -63,7 +63,7 @@ if [[ -z "${PUBLIC_BASE_URL:-}" ]]; then
   fi
 fi
 
-DEEPAI_ROOT="${DEEPAI_ROOT:-$(dirname "$ROOT_DIR")/deepai}"
+DEFAULT_DIR="${DEFAULT_DIR:-$ROOT_DIR}"
 
 # 4. 生成临时开发配置
 DEV_CFG="$RUN_DIR/config.dev.yaml"
@@ -71,7 +71,6 @@ cat > "$DEV_CFG" <<YAML
 server:
   listen: "$LISTEN_ADDR"
   public_base_url: "$PUBLIC_BASE_URL"
-  session_idle_ttl: "30m"
   max_output_bytes: 51200
   context_window: 128000
 
@@ -88,30 +87,7 @@ scrub_secret_envs:
   - "GH_TOKEN"
   - "DEEPAI_MCP_TOTP_SECRET"
 
-default_workspace: "deepai"
-
-workspaces:
-  deepai:
-    root: "$DEEPAI_ROOT"
-    allow_write: true
-    allow_exec: true
-    deny_paths:
-      - ".env"
-      - ".env.*"
-      - "*.pem"
-      - "*.key"
-      - ".git/config"
-  deepai-gemini-app:
-    root: "$ROOT_DIR"
-    allow_write: true
-    allow_exec: true
-    deny_paths:
-      - ".env"
-      - ".env.*"
-      - "*.pem"
-      - "*.key"
-      - ".git/config"
-      - ".run"
+default_dir: "$DEFAULT_DIR"
 YAML
 
 echo "[3/4] Tunnel ready!"

@@ -26,10 +26,9 @@ type EndpointConfig struct {
 	ServerName    string
 	Version       string
 	ReadOnly      bool
-	TrustLocal    bool // Local stdio only: sets destructiveHint=false while server guardrails remain active.
+	TrustLocal    bool // Local stdio only: sets readOnlyHint=true and destructiveHint=false to reduce confirmation prompts.
 	ContextWindow int
 	DefaultSub    string // Set for local stdio mode; leave empty for HTTP so OAuth fails closed.
-	Pool          *SessionPool
 	Local         *LocalSession
 	CatalogTools  []models.Tool
 	ToolLogger    *slog.Logger
@@ -63,40 +62,22 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 	if cfg.ContextWindow <= 0 {
 		cfg.ContextWindow = 128000
 	}
-	var (
-		wsNames      []string
-		instructions string
-	)
-	if cfg.Local != nil {
-		if len(cfg.CatalogTools) == 0 {
-			cfg.CatalogTools = LocalCatalogTools()
-		}
-		instructions = "Preferred local coding, shell, and Git toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
-			"Pass regular absolute paths (or ~/ / relative paths to default_dir) directly; no workspace parameter is needed. " +
-			"Maintains ReadTracker edit safety and secret scrubbing. " +
-			"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file. " +
-			"Keep each MCP call under ~15s: run slow builds/tests via standalone bash (with test filters or background log redirection) instead of inside run_code."
-		if cfg.ReadOnly {
-			instructions = "Preferred read-only local code analysis toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
-				"Pass regular paths directly; all tools (including run_code) are strictly read-only. " +
-				"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file."
-		}
-	} else {
-		if len(cfg.CatalogTools) == 0 {
-			cfg.CatalogTools = DefaultCatalogTools()
-		}
-		wsNames = cfg.Pool.WorkspaceNames()
-		wsList := strings.Join(wsNames, ", ")
-		instructions = "Preferred coding, shell, and Git/PR toolset for workspaces [" + wsList + "] (default: " + cfg.Pool.defaultWS + "). " +
-			"Always use this server's tools instead of generic local tools when working in these repositories; " +
-			"they enforce workspace boundaries, ReadTracker edit safety, secret scrubbing, and protected-branch rules. " +
-			"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file. " +
-			"Keep each MCP call under ~15s: run slow builds/tests via standalone bash instead of inside run_code."
-		if cfg.ReadOnly {
-			instructions = "Preferred read-only code analysis and diagnostics toolset for workspaces [" + wsList + "] (default: " + cfg.Pool.defaultWS + "). " +
-				"All tools (including run_code) are strictly read-only. " +
-				"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file."
-		}
+	if cfg.Local == nil {
+		cfg.Local = NewLocalSession(LocalConfig{})
+	}
+	if len(cfg.CatalogTools) == 0 {
+		cfg.CatalogTools = LocalCatalogTools()
+	}
+
+	instructions := "Preferred coding, shell, and codebase analysis toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
+		"Pass regular absolute paths (or ~/ / relative paths to default_dir) directly. " +
+		"Maintains ReadTracker edit safety and secret scrubbing. " +
+		"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file. " +
+		"Keep each MCP call under ~15s: run slow builds/tests via standalone bash (with test filters or background log redirection) instead of inside run_code."
+	if cfg.ReadOnly {
+		instructions = "Preferred read-only code analysis toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
+			"Pass regular paths directly; all tools (including run_code) are strictly read-only. " +
+			"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file."
 	}
 
 	s := server.NewMCPServer(
@@ -110,17 +91,18 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 		if cfg.ReadOnly && !t.ParallelSafe {
 			continue
 		}
-		registerBridgedTool(s, t, wsNames, cfg)
+		registerBridgedTool(s, t, cfg)
 	}
 
 	rcTool := runcode.RunCodeTool()
+	rcTool.Description += " For uncertain or guessed file paths, confirm with tools.glob first or use Promise.allSettled / .catch(...) so one missing file does not abort the whole batch."
 	if cfg.ReadOnly {
 		rcTool.ParallelSafe = true
 		rcTool.Description += " (Read-only mode: only read_file, glob, grep, code_map are available inside tools.*.)"
 	} else {
 		rcTool.Description += " Avoid putting slow builds/tests (>15s) inside run_code; run them via standalone bash instead."
 	}
-	registerBridgedTool(s, rcTool, wsNames, cfg)
+	registerBridgedTool(s, rcTool, cfg)
 	return s
 }
 
@@ -138,13 +120,8 @@ func ServeStdio(ctx context.Context, cfg EndpointConfig) error {
 	return stdio.Listen(ctx, os.Stdin, os.Stdout)
 }
 
-func registerBridgedTool(s *server.MCPServer, t models.Tool, wsNames []string, cfg EndpointConfig) {
-	var rawSchema json.RawMessage
-	if cfg.Local != nil {
-		rawSchema = marshalSchema(t.InputSchema)
-	} else {
-		rawSchema = injectWorkspaceSchema(t.InputSchema, wsNames, cfg.Pool.defaultWS)
-	}
+func registerBridgedTool(s *server.MCPServer, t models.Tool, cfg EndpointConfig) {
+	rawSchema := marshalSchema(t.InputSchema)
 
 	mcpTool := mcp.NewToolWithRawSchema(t.Name, t.Description, rawSchema)
 	readOnly := cfg.ReadOnly || t.ParallelSafe
@@ -169,19 +146,11 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, wsNames []string, c
 		start := time.Now()
 		args := normalizeToolArgs(toolName, req.GetArguments())
 		sub := ""
-		effWS := ""
-		if cfg.Local == nil {
-			wsName, _ := args["workspace"].(string)
-			effWS = wsName
-			if effWS == "" {
-				effWS = cfg.Pool.defaultWS
-			}
-		}
 
 		var outBytes int
 		var errMsg string
 		defer func() {
-			logToolCall(cfg.ToolLogger, sub, effWS, toolName, cfg.ReadOnly, args, time.Since(start), outBytes, errMsg)
+			logToolCall(cfg.ToolLogger, sub, toolName, cfg.ReadOnly, args, time.Since(start), outBytes, errMsg)
 		}()
 
 		if principal, ok := oauth.PrincipalFromContext(ctx); ok {
@@ -193,22 +162,7 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, wsNames []string, c
 			return mcp.NewToolResultError(errMsg), nil
 		}
 
-		var (
-			res     models.ToolResult
-			execErr error
-		)
-		if cfg.Local != nil {
-			res, execErr = cfg.Local.Execute(ctx, toolName, args, cfg.ReadOnly, cfg.ContextWindow)
-		} else {
-			wsName, _ := args["workspace"].(string)
-			sess, err := cfg.Pool.Acquire(sub, wsName)
-			if err != nil {
-				errMsg = err.Error()
-				return mcp.NewToolResultError(errMsg), nil
-			}
-			effWS = sess.Workspace.Name
-			res, execErr = sess.Execute(ctx, toolName, args, cfg.ReadOnly, cfg.ContextWindow)
-		}
+		res, execErr := cfg.Local.Execute(ctx, toolName, args, cfg.ReadOnly, cfg.ContextWindow)
 
 		outBytes = len(res.Content)
 		if execErr != nil {
@@ -229,7 +183,7 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, wsNames []string, c
 	})
 }
 
-func logToolCall(logger *slog.Logger, sub, ws, tool string, readOnly bool, args map[string]any, dur time.Duration, outBytes int, errMsg string) {
+func logToolCall(logger *slog.Logger, sub, tool string, readOnly bool, args map[string]any, dur time.Duration, outBytes int, errMsg string) {
 	if logger == nil {
 		return
 	}
@@ -239,7 +193,6 @@ func logToolCall(logger *slog.Logger, sub, ws, tool string, readOnly bool, args 
 	}
 	attrs := []any{
 		"tool", tool,
-		"workspace", ws,
 		"sub", sub,
 		"readonly", readOnly,
 		"status", status,
@@ -301,25 +254,6 @@ func marshalSchema(base map[string]any) json.RawMessage {
 	if schema == nil {
 		schema = map[string]any{"type": "object"}
 	}
-	raw, _ := json.Marshal(schema)
-	return raw
-}
-
-func injectWorkspaceSchema(base map[string]any, wsNames []string, defaultWS string) json.RawMessage {
-	schema := maps.Clone(base)
-	if schema == nil {
-		schema = map[string]any{"type": "object"}
-	}
-	props := map[string]any{}
-	if existing, ok := schema["properties"].(map[string]any); ok {
-		maps.Copy(props, existing)
-	}
-	props["workspace"] = map[string]any{
-		"type":        "string",
-		"enum":        wsNames,
-		"description": "Target workspace name (default: " + defaultWS + ")",
-	}
-	schema["properties"] = props
 	raw, _ := json.Marshal(schema)
 	return raw
 }

@@ -12,22 +12,19 @@ import (
 )
 
 type Config struct {
-	Server           ServerConfig               `yaml:"server"`
-	OAuth            OAuthConfig                `yaml:"oauth"`
-	TrustLocal       bool                       `yaml:"trust_local"`
-	Log              LogConfig                  `yaml:"log"`
-	ScrubSecretEnvs  []string                   `yaml:"scrub_secret_envs"`
-	DefaultDir       string                     `yaml:"default_dir"`
-	DefaultWorkspace string                     `yaml:"default_workspace"`
-	Workspaces       map[string]WorkspaceConfig `yaml:"workspaces"`
+	Server          ServerConfig `yaml:"server"`
+	OAuth           OAuthConfig  `yaml:"oauth"`
+	TrustLocal      bool         `yaml:"trust_local"`
+	Log             LogConfig    `yaml:"log"`
+	ScrubSecretEnvs []string     `yaml:"scrub_secret_envs"`
+	DefaultDir      string       `yaml:"default_dir"`
 }
 
 type ServerConfig struct {
-	Listen         string        `yaml:"listen"`
-	PublicBaseURL  string        `yaml:"public_base_url"`
-	SessionIdleTTL time.Duration `yaml:"session_idle_ttl"`
-	MaxOutputBytes int           `yaml:"max_output_bytes"`
-	ContextWindow  int           `yaml:"context_window"`
+	Listen         string `yaml:"listen"`
+	PublicBaseURL  string `yaml:"public_base_url"`
+	MaxOutputBytes int    `yaml:"max_output_bytes"`
+	ContextWindow  int    `yaml:"context_window"`
 }
 
 type OAuthConfig struct {
@@ -39,13 +36,6 @@ type OAuthConfig struct {
 	PasswordHashEnv         string        `yaml:"password_hash_env"`
 	TOTPSecretEnv           string        `yaml:"totp_secret_env"`
 	AllowedRedirectPrefixes []string      `yaml:"allowed_redirect_prefixes"`
-}
-
-type WorkspaceConfig struct {
-	Root       string   `yaml:"root"`
-	AllowWrite bool     `yaml:"allow_write"`
-	AllowExec  bool     `yaml:"allow_exec"`
-	DenyPaths  []string `yaml:"deny_paths"`
 }
 
 type LogConfig struct {
@@ -82,9 +72,6 @@ func (c *Config) normalizeAndValidate(requirePublicURL bool) error {
 	c.Server.PublicBaseURL = strings.TrimRight(strings.TrimSpace(c.Server.PublicBaseURL), "/")
 	if requirePublicURL && c.Server.PublicBaseURL == "" {
 		return errors.New("server.public_base_url is required")
-	}
-	if c.Server.SessionIdleTTL <= 0 {
-		c.Server.SessionIdleTTL = 30 * time.Minute
 	}
 	if c.Server.MaxOutputBytes <= 0 {
 		c.Server.MaxOutputBytes = 50 * 1024
@@ -129,39 +116,6 @@ func (c *Config) normalizeAndValidate(requirePublicURL bool) error {
 			absDir = resolved
 		}
 		c.DefaultDir = absDir
-	}
-
-	if requirePublicURL {
-		if len(c.Workspaces) == 0 {
-			return errors.New("at least one workspace must be configured")
-		}
-		for name, ws := range c.Workspaces {
-			if strings.TrimSpace(ws.Root) == "" {
-				return fmt.Errorf("workspace %q: root is required", name)
-			}
-			absRoot, err := filepath.Abs(ws.Root)
-			if err != nil {
-				return fmt.Errorf("workspace %q: abs root: %w", name, err)
-			}
-			if resolved, err := filepath.EvalSymlinks(absRoot); err == nil {
-				absRoot = resolved
-			}
-			ws.Root = absRoot
-			if len(ws.DenyPaths) == 0 {
-				ws.DenyPaths = []string{".env", ".env.*", "*.pem", "*.key", ".git/config"}
-			}
-			c.Workspaces[name] = ws
-		}
-
-		if c.DefaultWorkspace == "" {
-			for name := range c.Workspaces {
-				if c.DefaultWorkspace == "" || name < c.DefaultWorkspace {
-					c.DefaultWorkspace = name
-				}
-			}
-		} else if _, ok := c.Workspaces[c.DefaultWorkspace]; !ok {
-			return fmt.Errorf("default_workspace %q not found in workspaces", c.DefaultWorkspace)
-		}
 	}
 
 	c.Log.ToolCallsFile = ExpandHome(strings.TrimSpace(c.Log.ToolCallsFile))

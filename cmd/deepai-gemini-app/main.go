@@ -133,31 +133,17 @@ func runServe(args []string) error {
 		return err
 	}
 
-	workspaces := make(map[string]mcpbridge.WorkspaceConfig, len(cfg.Workspaces))
-	for name, ws := range cfg.Workspaces {
-		workspaces[name] = mcpbridge.WorkspaceConfig{
-			Name:       name,
-			Root:       ws.Root,
-			AllowWrite: ws.AllowWrite,
-			AllowExec:  ws.AllowExec,
-			DenyPaths:  ws.DenyPaths,
-		}
-	}
-
-	pool := mcpbridge.NewSessionPool(mcpbridge.PoolConfig{
-		Workspaces:  workspaces,
-		DefaultWS:   cfg.DefaultWorkspace,
-		IdleTTL:     cfg.Server.SessionIdleTTL,
+	sess := mcpbridge.NewLocalSession(mcpbridge.LocalConfig{
+		DefaultDir:  cfg.DefaultDir,
 		MaxOutBytes: cfg.Server.MaxOutputBytes,
 		Scrubber:    mcpbridge.NewScrubber(cfg.ScrubSecretEnvs),
-		ExtraTools:  mcpbridge.WorkspaceExecTools,
+		GuardBash:   true,
 	})
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	pool.StartJanitor(ctx)
 
-	catalog := append(mcpbridge.DefaultCatalogTools(), mcpbridge.ExecCatalogTools()...)
+	catalog := mcpbridge.LocalCatalogTools()
 
 	mux := http.NewServeMux()
 	authSrv.RegisterRoutes(mux)
@@ -171,7 +157,7 @@ func runServe(args []string) error {
 		Version:       version,
 		ReadOnly:      true,
 		ContextWindow: cfg.Server.ContextWindow,
-		Pool:          pool,
+		Local:         sess,
 		CatalogTools:  catalog,
 		ToolLogger:    toolLogger,
 	})
@@ -180,7 +166,7 @@ func runServe(args []string) error {
 		Version:       version,
 		ReadOnly:      false,
 		ContextWindow: cfg.Server.ContextWindow,
-		Pool:          pool,
+		Local:         sess,
 		CatalogTools:  catalog,
 		ToolLogger:    toolLogger,
 	})
