@@ -100,6 +100,7 @@ func main() {
 		serverName = "deepai-local-readonly"
 	}
 
+	localSess := mcpbridge.NewLocalSession(localCfg)
 	epCfg := mcpbridge.EndpointConfig{
 		ServerName:    serverName,
 		Version:       version,
@@ -107,8 +108,8 @@ func main() {
 		TrustLocal:    trustLocal || cfgTrustLocal,
 		ContextWindow: ctxWindow,
 		DefaultSub:    "local",
-		Local:         mcpbridge.NewLocalSession(localCfg),
-		CatalogTools:  mcpbridge.LocalCatalogTools(),
+		Local:         localSess,
+		CatalogTools:  localSess.CatalogTools(),
 		ToolLogger:    toolLogger,
 	}
 

@@ -133,10 +133,13 @@ func TestToolCallLogging(t *testing.T) {
 	longScript := strings.Repeat("a", maxLoggedArgLen+50)
 	logToolCall(logger, "local", "claude-code", "run_code", true, map[string]any{
 		"script": longScript,
-	}, 12*time.Millisecond, 256, "")
+	}, 12*time.Millisecond, 256, "", nil, "", "")
 	logToolCall(logger, "local", "", "read_file", true, map[string]any{
 		"path": "missing.go",
-	}, 2*time.Millisecond, 0, "file not found")
+	}, 2*time.Millisecond, 0, "file not found", nil, "", "")
+	logToolCall(logger, "local", "gemini-client", "bash", false, map[string]any{
+		"command": "zig build test",
+	}, 20*time.Second, 1200, "", context.DeadlineExceeded, "t_43", "running")
 
 	if err := closer.Close(); err != nil {
 		t.Fatalf("close logger: %v", err)
@@ -147,8 +150,8 @@ func TestToolCallLogging(t *testing.T) {
 		t.Fatalf("read log file: %v", err)
 	}
 	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 2 {
-		t.Fatalf("expected 2 log lines, got %d: %s", len(lines), string(data))
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 log lines, got %d: %s", len(lines), string(data))
 	}
 
 	var first map[string]any
@@ -179,5 +182,16 @@ func TestToolCallLogging(t *testing.T) {
 	}
 	if _, hasClient := second["client"]; hasClient {
 		t.Fatalf("expected empty client to be omitted: %+v", second)
+	}
+
+	var third map[string]any
+	if err := json.Unmarshal([]byte(lines[2]), &third); err != nil {
+		t.Fatalf("unmarshal line 2: %v", err)
+	}
+	if third["status"] != "canceled" || third["client_canceled"] != true || third["task_id"] != "t_43" || third["task_status"] != "running" {
+		t.Fatalf("unexpected third record: %+v", third)
+	}
+	if third["cancel_reason"] != context.DeadlineExceeded.Error() {
+		t.Fatalf("unexpected cancel_reason: %+v", third)
 	}
 }

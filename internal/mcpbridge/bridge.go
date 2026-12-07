@@ -66,7 +66,7 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 		cfg.Local = NewLocalSession(LocalConfig{})
 	}
 	if len(cfg.CatalogTools) == 0 {
-		cfg.CatalogTools = LocalCatalogTools()
+		cfg.CatalogTools = cfg.Local.CatalogTools()
 	}
 
 	instructions := "Preferred coding, shell, and codebase analysis toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
@@ -153,8 +153,11 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, cfg EndpointConfig)
 
 		var outBytes int
 		var errMsg string
+		var taskID string
+		var taskStatus string
+		var cancelErr error
 		defer func() {
-			logToolCall(cfg.ToolLogger, sub, clientName, toolName, cfg.ReadOnly, args, time.Since(start), outBytes, errMsg)
+			logToolCall(cfg.ToolLogger, sub, clientName, toolName, cfg.ReadOnly, args, time.Since(start), outBytes, errMsg, cancelErr, taskID, taskStatus)
 		}()
 
 		if principal, ok := oauth.PrincipalFromContext(ctx); ok {
@@ -186,6 +189,13 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, cfg EndpointConfig)
 		res, execErr := cfg.Local.Execute(ctx, toolName, args, cfg.ReadOnly, cfg.ContextWindow)
 
 		outBytes = len(res.Content)
+		cancelErr = ctx.Err()
+		if id, ok := res.Data["task_id"].(string); ok {
+			taskID = id
+		}
+		if st, ok := res.Data["status"].(string); ok {
+			taskStatus = st
+		}
 		if execErr != nil {
 			errMsg = res.Error
 			if errMsg == "" {
@@ -204,15 +214,17 @@ func registerBridgedTool(s *server.MCPServer, t models.Tool, cfg EndpointConfig)
 	})
 }
 
-func logToolCall(logger *slog.Logger, sub, clientName, tool string, readOnly bool, args map[string]any, dur time.Duration, outBytes int, errMsg string) {
+func logToolCall(logger *slog.Logger, sub, clientName, tool string, readOnly bool, args map[string]any, dur time.Duration, outBytes int, errMsg string, cancelErr error, taskID, taskStatus string) {
 	if logger == nil {
 		return
 	}
 	status := "ok"
 	if errMsg != "" {
 		status = "error"
+	} else if cancelErr != nil {
+		status = "canceled"
 	}
-	attrs := make([]any, 0, 18)
+	attrs := make([]any, 0, 24)
 	attrs = append(attrs, "tool", tool, "sub", sub)
 	if clientName != "" {
 		attrs = append(attrs, "client", clientName)
@@ -224,6 +236,15 @@ func logToolCall(logger *slog.Logger, sub, clientName, tool string, readOnly boo
 		"output_bytes", outBytes,
 		"args", summarizeArgs(args),
 	)
+	if taskID != "" {
+		attrs = append(attrs, "task_id", taskID)
+		if taskStatus != "" {
+			attrs = append(attrs, "task_status", taskStatus)
+		}
+	}
+	if cancelErr != nil {
+		attrs = append(attrs, "client_canceled", true, "cancel_reason", cancelErr.Error())
+	}
 	if errMsg != "" {
 		if len(errMsg) > maxLoggedArgLen {
 			errMsg = errMsg[:maxLoggedArgLen] + "..."

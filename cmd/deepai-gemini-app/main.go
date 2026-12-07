@@ -151,7 +151,7 @@ func runServe(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	catalog := mcpbridge.LocalCatalogTools()
+	catalog := sess.CatalogTools()
 
 	mux := http.NewServeMux()
 	authSrv.RegisterRoutes(mux)

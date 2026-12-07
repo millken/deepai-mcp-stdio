@@ -128,9 +128,20 @@ func (s *LocalSession) TaskSnapshots() []bashTaskSnapshot {
 
 // LocalCatalogTools returns tool definitions exposed by local stdio MCP mode.
 func LocalCatalogTools() []models.Tool {
+	return localCatalogToolsWith(nil)
+}
+
+func (s *LocalSession) CatalogTools() []models.Tool {
+	if s == nil {
+		return LocalCatalogTools()
+	}
+	return localCatalogToolsWith(s.tasks)
+}
+
+func localCatalogToolsWith(tasks *bashTaskManager) []models.Tool {
 	out := make([]models.Tool, 0, len(DefaultCatalogTools())+1)
 	out = append(out, DefaultCatalogTools()...)
-	out = append(out, localBashTool("", false, nil, nil))
+	out = append(out, localBashTool("", false, tasks, nil))
 	return out
 }
 
@@ -263,6 +274,12 @@ func resolveLocalPath(baseDir, raw string) string {
 }
 
 func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, onGitRewrite func(dir, cmdStr string, exitCode int)) models.Tool {
+	defSec := int(defaultBashWaitTimeout / time.Second)
+	maxSec := int(defaultBashMaxTimeout / time.Second)
+	if tasks != nil {
+		defSec = max(1, int(tasks.cfg.DefaultTimeout/time.Second))
+		maxSec = max(1, int(tasks.cfg.MaxTimeout/time.Second))
+	}
 	return models.Tool{
 		Name:        "bash",
 		Description: `Run a shell command in cwd (default: configured default_dir; supports ~/ expansion). Short commands return JSON {stdout, stderr, exit_code} directly. Commands that exceed the wait timeout (or started with background=true) continue running in the daemon background (up to max_task_runtime, default 30m) with live log_path and return {task_id, status: "running", log_path, stdout, stderr}. Manage background tasks via the same bash tool using task_id + action (status|wait|kill) or action="list".`,
@@ -272,7 +289,7 @@ func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, on
 			"properties": map[string]any{
 				"command":    map[string]any{"type": "string", "description": "Shell command to execute (required unless task_id or action='list' is set)"},
 				"cwd":        map[string]any{"type": "string", "description": "Working directory (absolute, ~/, or relative to default_dir)"},
-				"timeout":    map[string]any{"type": "number", "description": "Seconds to wait before returning (default 30, max 300). If still running, the command is promoted to background instead of killed."},
+				"timeout":    map[string]any{"type": "number", "description": fmt.Sprintf("Seconds to wait before returning (default %d, max %d). If still running, the command is promoted to background instead of killed.", defSec, maxSec)},
 				"background": map[string]any{"type": "boolean", "description": "Start immediately in background and return task_id + log_path without waiting"},
 				"task_id":    map[string]any{"type": "string", "description": "Background task ID to inspect, wait on, or kill"},
 				"action":     map[string]any{"type": "string", "enum": []any{"status", "wait", "kill", "list"}, "description": "Task management action (defaults to 'status' when task_id is provided)"},
@@ -296,6 +313,7 @@ func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, on
 			}
 
 			if taskID != "" {
+				_, maxWait := tasks.effectiveTimeouts(ctx)
 				if action == "" {
 					action = "status"
 				}
@@ -308,7 +326,7 @@ func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, on
 					t.mu.Lock()
 					snap := t.snapshotLocked()
 					t.mu.Unlock()
-					return formatTaskResult(call, snap, hasOffset, offset), nil
+					return formatTaskResult(call, snap, hasOffset, offset, maxWait), nil
 
 				case "wait":
 					t, ok := tasks.get(taskID)
@@ -320,14 +338,14 @@ func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, on
 					t.mu.Lock()
 					snap := t.snapshotLocked()
 					t.mu.Unlock()
-					return formatTaskResult(call, snap, hasOffset, offset), nil
+					return formatTaskResult(call, snap, hasOffset, offset, maxWait), nil
 
 				case "kill":
 					snap, err := tasks.kill(taskID)
 					if err != nil {
 						return failedToolResult(call, err.Error()), nil
 					}
-					return formatTaskResult(call, snap, false, 0), nil
+					return formatTaskResult(call, snap, false, 0, maxWait), nil
 
 				default:
 					return failedToolResult(call, fmt.Sprintf("unsupported bash action %q (use status, wait, kill, or list)", action)), nil
@@ -364,6 +382,7 @@ func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, on
 				return failedToolResult(call, err.Error()), nil
 			}
 
+			_, maxWait := tasks.effectiveTimeouts(ctx)
 			bg, _ := call.Arguments["background"].(bool)
 			if bg {
 				if err := tasks.promote(task); err != nil {
@@ -372,7 +391,7 @@ func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, on
 				task.mu.Lock()
 				snap := task.snapshotLocked()
 				task.mu.Unlock()
-				return formatTaskResult(call, snap, false, 0), nil
+				return formatTaskResult(call, snap, false, 0, maxWait), nil
 			}
 
 			waitDur := tasks.resolveWaitTimeout(ctx, call.Arguments)
@@ -408,7 +427,7 @@ func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, on
 			task.mu.Lock()
 			snap := task.snapshotLocked()
 			task.mu.Unlock()
-			return formatTaskResult(call, snap, false, 0), nil
+			return formatTaskResult(call, snap, false, 0, maxWait), nil
 		},
 	}
 }

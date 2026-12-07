@@ -681,7 +681,7 @@ func formatTaskListText(snaps []bashTaskSnapshot) string {
 	return b.String()
 }
 
-func formatTaskResult(call models.ToolCall, snap bashTaskSnapshot, hasOffset bool, offset int64) models.ToolResult {
+func formatTaskResult(call models.ToolCall, snap bashTaskSnapshot, hasOffset bool, offset int64, maxWait time.Duration) models.ToolResult {
 	elapsed := snap.elapsed()
 	payload := map[string]any{
 		"task_id":     snap.ID,
@@ -719,9 +719,13 @@ func formatTaskResult(call models.ToolCall, snap bashTaskSnapshot, hasOffset boo
 		payload["stderr"] = stderr
 	}
 	if snap.Status == taskStatusRunning {
+		hintSec := 60
+		if maxWait > 0 {
+			hintSec = min(60, max(1, int(maxWait/time.Second)))
+		}
 		payload["hint"] = fmt.Sprintf(
-			`Still running (%s): %s (log: %s). Use bash({task_id: %q, action: "wait", timeout: 60}), bash({task_id: %q, action: "status"}), or bash({task_id: %q, action: "kill"}).`,
-			elapsed.String(), compactCommand(snap.Command, 60), snap.LogPath, snap.ID, snap.ID, snap.ID,
+			`Still running (%s): %s (log: %s). Use bash({task_id: %q, action: "wait", timeout: %d}), bash({task_id: %q, action: "status"}), or bash({task_id: %q, action: "kill"}).`,
+			elapsed.String(), compactCommand(snap.Command, 60), snap.LogPath, snap.ID, hintSec, snap.ID, snap.ID,
 		)
 	}
 	raw, _ := json.Marshal(payload)
