@@ -73,7 +73,7 @@ func NewMCPServer(cfg EndpointConfig) *server.MCPServer {
 		"Pass regular absolute paths (or ~/ / relative paths to default_dir) directly. " +
 		"Maintains ReadTracker edit safety and secret scrubbing. " +
 		"Always use run_code with Promise.all when reading 2+ files or chaining grep then read_file. " +
-		"For long-running builds/tests, use standalone bash (commands exceeding wait timeout auto-promote to background with task_id + log_path; manage via bash task_id + action=wait|status|kill)."
+		"For long-running builds/tests (>15s), use standalone bash with background=true (or timeout<=15) and manage via bash(task_id, action=wait|status|kill); to save context, avoid verbose flags (e.g. prefer zig build --summary failures over --summary all), pass offset=next_offset on wait/status to read only new output, and use grep/read_file on log_path for large logs."
 	if cfg.ReadOnly {
 		instructions = "Preferred read-only code analysis toolset (default_dir: " + cfg.Local.DefaultDir() + "). " +
 			"Pass regular paths directly; all tools (including run_code) are strictly read-only. " +

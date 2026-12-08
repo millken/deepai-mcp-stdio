@@ -28,6 +28,7 @@ const (
 	defaultProgressPeriod  = 3 * time.Second
 	maxCompletedTasks      = 64
 	maxLastLineLen         = 160
+	runningOutputCap       = 4 * 1024
 )
 
 type progressFuncKey struct{}
@@ -700,6 +701,9 @@ func formatTaskResult(call models.ToolCall, snap bashTaskSnapshot, hasOffset boo
 	if snap.Status != taskStatusRunning {
 		payload["exit_code"] = snap.ExitCode
 	}
+	var nextOffset int64
+	var hasNextOffset bool
+	truncated := false
 	if hasOffset {
 		chunk, nextOff, err := readLogSlice(snap.LogPath, offset, bashOutputCap)
 		if err != nil {
@@ -707,13 +711,39 @@ func formatTaskResult(call models.ToolCall, snap bashTaskSnapshot, hasOffset boo
 		} else {
 			payload["stdout"] = chunk
 			payload["next_offset"] = nextOff
+			nextOffset = nextOff
+			hasNextOffset = true
 		}
 	} else {
 		stdout := snap.Stdout
 		stderr := snap.Stderr
-		if len(stdout)+len(stderr) > bashOutputCap {
+		if snap.LogPath != "" {
+			if info, err := os.Stat(snap.LogPath); err == nil {
+				nextOffset = info.Size()
+				hasNextOffset = true
+				payload["next_offset"] = nextOffset
+				payload["log_bytes"] = nextOffset
+			}
+		}
+		if snap.Status == taskStatusRunning {
+			if len(stdout)+len(stderr) > runningOutputCap {
+				truncated = true
+				stderrBudget := min(len(stderr), runningOutputCap)
+				stdoutBudget := runningOutputCap - stderrBudget
+				if len(stdout) > stdoutBudget {
+					stdout = truncateTail(stdout, stdoutBudget)
+				}
+				if len(stderr) > stderrBudget {
+					stderr = truncateTail(stderr, stderrBudget)
+				}
+			}
+		} else if len(stdout)+len(stderr) > bashOutputCap {
+			truncated = true
 			stdout = truncateHeadTail(stdout, bashOutputCap)
 			stderr = truncateHeadTail(stderr, max(0, bashOutputCap-len(stdout)))
+		}
+		if truncated {
+			payload["output_truncated"] = true
 		}
 		payload["stdout"] = stdout
 		payload["stderr"] = stderr
@@ -723,9 +753,21 @@ func formatTaskResult(call models.ToolCall, snap bashTaskSnapshot, hasOffset boo
 		if maxWait > 0 {
 			hintSec = min(60, max(1, int(maxWait/time.Second)))
 		}
+		if hasNextOffset {
+			payload["hint"] = fmt.Sprintf(
+				`Still running (%s): %s (log: %s). To save context, pass offset=%d on wait/status: bash({task_id: %q, action: "wait", timeout: %d, offset: %d}), bash({task_id: %q, action: "kill"}), or grep/read_file on log_path.`,
+				elapsed.String(), compactCommand(snap.Command, 60), snap.LogPath, nextOffset, snap.ID, hintSec, nextOffset, snap.ID,
+			)
+		} else {
+			payload["hint"] = fmt.Sprintf(
+				`Still running (%s): %s (log: %s). Use bash({task_id: %q, action: "wait", timeout: %d}), bash({task_id: %q, action: "status"}), or bash({task_id: %q, action: "kill"}).`,
+				elapsed.String(), compactCommand(snap.Command, 60), snap.LogPath, snap.ID, hintSec, snap.ID, snap.ID,
+			)
+		}
+	} else if truncated && snap.LogPath != "" {
 		payload["hint"] = fmt.Sprintf(
-			`Still running (%s): %s (log: %s). Use bash({task_id: %q, action: "wait", timeout: %d}), bash({task_id: %q, action: "status"}), or bash({task_id: %q, action: "kill"}).`,
-			elapsed.String(), compactCommand(snap.Command, 60), snap.LogPath, snap.ID, hintSec, snap.ID, snap.ID,
+			`Output truncated to save context (full log: %s). Use grep(path=%q, pattern="error|FAIL") or ranged read_file on log_path instead of dumping the full log.`,
+			snap.LogPath, snap.LogPath,
 		)
 	}
 	raw, _ := json.Marshal(payload)

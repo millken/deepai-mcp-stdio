@@ -227,6 +227,29 @@ func truncateHeadTail(s string, maxBytes int) string {
 	return models.TruncateBytes(s, head) + marker + s[tailStart:]
 }
 
+func truncateTail(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	marker := "... (earlier output omitted; see log_path)\n"
+	if maxBytes <= len(marker) {
+		tailStart := len(s) - maxBytes
+		for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+			tailStart++
+		}
+		return s[tailStart:]
+	}
+	avail := maxBytes - len(marker)
+	tailStart := len(s) - avail
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	return marker + s[tailStart:]
+}
+
 func failedToolResult(call models.ToolCall, msg string) models.ToolResult {
 	return models.ToolResult{
 		CallID:   call.ID,

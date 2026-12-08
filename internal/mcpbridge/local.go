@@ -282,7 +282,7 @@ func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, on
 	}
 	return models.Tool{
 		Name:        "bash",
-		Description: `Run a shell command in cwd (default: configured default_dir; supports ~/ expansion). Short commands return JSON {stdout, stderr, exit_code} directly. Commands that exceed the wait timeout (or started with background=true) continue running in the daemon background (up to max_task_runtime, default 30m) with live log_path and return {task_id, status: "running", log_path, stdout, stderr}. Manage background tasks via the same bash tool using task_id + action (status|wait|kill) or action="list".`,
+		Description: `Run a shell command in cwd (default: configured default_dir; supports ~/ expansion). Short commands return JSON {stdout, stderr, exit_code} directly. Commands that exceed the wait timeout (or started with background=true) continue running in the daemon background (up to max_task_runtime, default 30m) with live log_path and return {task_id, status: "running", log_path, next_offset, stdout, stderr}. Manage background tasks via task_id + action (status|wait|kill) or action="list". To save context on verbose builds/tests, pass offset=next_offset on subsequent wait/status calls to read only new output, or use grep/read_file on log_path instead of dumping full logs.`,
 		Groups:      []string{"ops"},
 		InputSchema: map[string]any{
 			"type": "object",
@@ -293,7 +293,7 @@ func localBashTool(defaultDir string, guardBash bool, tasks *bashTaskManager, on
 				"background": map[string]any{"type": "boolean", "description": "Start immediately in background and return task_id + log_path without waiting"},
 				"task_id":    map[string]any{"type": "string", "description": "Background task ID to inspect, wait on, or kill"},
 				"action":     map[string]any{"type": "string", "enum": []any{"status", "wait", "kill", "list"}, "description": "Task management action (defaults to 'status' when task_id is provided)"},
-				"offset":     map[string]any{"type": "number", "description": "Optional byte offset into task log for incremental reading with task_id"},
+				"offset":     map[string]any{"type": "number", "description": "Byte offset into task log (pass prior next_offset on wait/status to read only new output and save context)"},
 			},
 		},
 		Handler: func(ctx context.Context, call models.ToolCall) (models.ToolResult, error) {

@@ -349,3 +349,68 @@ func TestBashPromoteFailureTerminatesProcess(t *testing.T) {
 		}
 	}
 }
+
+func TestBashRunningCapsOutputAndSuggestsOffset(t *testing.T) {
+	dir := t.TempDir()
+	sess := NewLocalSession(LocalConfig{
+		DefaultDir: dir,
+		Bash: BashTaskConfig{
+			DefaultTimeout: 200 * time.Millisecond,
+			MaxTimeout:     5 * time.Second,
+			TaskLogDir:     filepath.Join(dir, "tasks"),
+		},
+	})
+	t.Cleanup(sess.Close)
+
+	// Emit >6KB of noisy output before sleeping so auto-promote sees >runningOutputCap bytes.
+	cmd := `i=0; while [ "$i" -lt 200 ]; do echo "STEP_TREE_LINE_${i}_XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX"; i=$((i+1)); done; sleep 0.4; echo FINAL_MARKER`
+	res, err := sess.Execute(context.Background(), "bash", map[string]any{
+		"command": cmd,
+	}, false, 128000)
+	if err != nil || res.Status == models.CallStatusFailed {
+		t.Fatalf("bash auto-promote failed: err=%v res=%+v", err, res)
+	}
+
+	var running map[string]any
+	if err := json.Unmarshal([]byte(res.Content), &running); err != nil {
+		t.Fatalf("unmarshal running: %v", err)
+	}
+	taskID, _ := running["task_id"].(string)
+	nextOff, ok := running["next_offset"].(float64)
+	if !ok || nextOff <= 0 {
+		t.Fatalf("expected positive next_offset on running task, got: %+v", running)
+	}
+	if running["output_truncated"] != true {
+		t.Fatalf("expected output_truncated=true for verbose running task, got: %+v", running)
+	}
+	stdoutStr, _ := running["stdout"].(string)
+	if len(stdoutStr) > runningOutputCap {
+		t.Fatalf("running stdout len=%d exceeded runningOutputCap=%d", len(stdoutStr), runningOutputCap)
+	}
+	if !strings.Contains(stdoutStr, "STEP_TREE_LINE_199") {
+		t.Fatalf("expected running stdout to keep latest tail lines, got: %q", stdoutStr)
+	}
+	hint, _ := running["hint"].(string)
+	if !strings.Contains(hint, "offset:") {
+		t.Fatalf("expected hint to suggest offset for incremental reading, got: %q", hint)
+	}
+
+	// Subsequent wait using next_offset should return only the new output (FINAL_MARKER), not earlier lines.
+	waitRes, err := sess.Execute(context.Background(), "bash", map[string]any{
+		"task_id": taskID,
+		"action":  "wait",
+		"timeout": 3.0,
+		"offset":  nextOff,
+	}, false, 128000)
+	if err != nil || waitRes.Status == models.CallStatusFailed {
+		t.Fatalf("bash incremental wait failed: err=%v res=%+v", err, waitRes)
+	}
+	var done map[string]any
+	if err := json.Unmarshal([]byte(waitRes.Content), &done); err != nil {
+		t.Fatalf("unmarshal done: %v", err)
+	}
+	incOut, _ := done["stdout"].(string)
+	if !strings.Contains(incOut, "FINAL_MARKER") || strings.Contains(incOut, "STEP_TREE_LINE_0_") {
+		t.Fatalf("expected incremental output with only FINAL_MARKER, got: %q", incOut)
+	}
+}
