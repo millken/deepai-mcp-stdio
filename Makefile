@@ -1,4 +1,4 @@
-.PHONY: build build-stdio build-linux build-stdio-linux install install-stdio install-daemon restart-daemon uninstall-daemon tasks run test vet fmt lint clean
+.PHONY: build build-stdio build-linux build-stdio-linux install install-stdio install-stdio-bin install-daemon daemon-plist daemon-unit reload-daemon restart-daemon uninstall-daemon tasks run test vet fmt lint clean
 
 HOST_OS := $(shell go env GOOS)
 HOST_ARCH := $(shell go env GOARCH)
@@ -39,17 +39,23 @@ install: build
 	mkdir -p ~/.local/bin
 	install -m 755 ./bin/$(BINARY) ~/.local/bin/$(BINARY)
 
-ifeq ($(HOST_OS),darwin)
-install-stdio: build-stdio
+install-stdio-bin: build-stdio
 	mkdir -p ~/.local/bin
 	install -m 755 ./bin/$(STDIO_BINARY) ~/.local/bin/$(STDIO_BINARY)
+
+ifeq ($(HOST_OS),darwin)
+install-stdio: install-stdio-bin
 	@if launchctl print "gui/$$(id -u)/$(DAEMON_LABEL)" >/dev/null 2>&1; then \
-		launchctl kickstart -k "gui/$$(id -u)/$(DAEMON_LABEL)"; \
+		$(MAKE) --no-print-directory reload-daemon; \
 	fi
 
-install-daemon: build-stdio
-	mkdir -p ~/.local/bin "$(dir $(DAEMON_PLIST))" "$(dir $(DAEMON_SOCK))"
-	install -m 755 ./bin/$(STDIO_BINARY) ~/.local/bin/$(STDIO_BINARY)
+# launchd does not re-read the plist on kickstart, so every reload regenerates it.
+daemon-plist:
+	@if [ ! -f "$(DAEMON_CONFIG)" ]; then \
+		echo "daemon config not found: $(DAEMON_CONFIG) (copy config.example.yaml to config.local.yaml or set DAEMON_CONFIG=<path>)" >&2; \
+		exit 1; \
+	fi
+	mkdir -p "$(dir $(DAEMON_PLIST))" "$(dir $(DAEMON_SOCK))"
 	printf '%s\n' \
 		'<?xml version="1.0" encoding="UTF-8"?>' \
 		'<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
@@ -82,33 +88,34 @@ install-daemon: build-stdio
 		'    <string>$(HOME)/Library/Logs/deepai-mcp-daemon.err.log</string>' \
 		'</dict>' \
 		'</plist>' > "$(DAEMON_PLIST)"
+
+reload-daemon: daemon-plist
+	@if [ ! -x "$(HOME)/.local/bin/$(STDIO_BINARY)" ]; then \
+		echo "$(STDIO_BINARY) not installed in ~/.local/bin (run 'make install-daemon' first)" >&2; \
+		exit 1; \
+	fi
 	-launchctl bootout "gui/$$(id -u)/$(DAEMON_LABEL)" >/dev/null 2>&1
 	launchctl bootstrap "gui/$$(id -u)" "$(DAEMON_PLIST)"
 
-restart-daemon:
-	@if launchctl print "gui/$$(id -u)/$(DAEMON_LABEL)" >/dev/null 2>&1; then \
-		launchctl kickstart -k "gui/$$(id -u)/$(DAEMON_LABEL)"; \
-	elif [ -f "$(DAEMON_PLIST)" ]; then \
-		launchctl bootstrap "gui/$$(id -u)" "$(DAEMON_PLIST)"; \
-	else \
-		echo "LaunchAgent not loaded and plist not found: $(DAEMON_PLIST) (run 'make install-daemon' first)" >&2; \
-		exit 1; \
-	fi
+install-daemon: daemon-plist install-stdio-bin reload-daemon
+
+restart-daemon: reload-daemon
 
 uninstall-daemon:
 	-launchctl bootout "gui/$$(id -u)/$(DAEMON_LABEL)" >/dev/null 2>&1
 	rm -f "$(DAEMON_PLIST)"
 else ifeq ($(HOST_OS),linux)
-install-stdio: build-stdio
-	mkdir -p ~/.local/bin
-	install -m 755 ./bin/$(STDIO_BINARY) ~/.local/bin/$(STDIO_BINARY)
+install-stdio: install-stdio-bin
 	@if command -v systemctl >/dev/null 2>&1 && systemctl --user is-active --quiet "$(SYSTEMD_UNIT)" 2>/dev/null; then \
-		systemctl --user restart "$(SYSTEMD_UNIT)"; \
+		$(MAKE) --no-print-directory reload-daemon; \
 	fi
 
-install-daemon: build-stdio
-	mkdir -p ~/.local/bin "$(dir $(SYSTEMD_UNIT_PATH))" "$(dir $(DAEMON_SOCK))"
-	install -m 755 ./bin/$(STDIO_BINARY) ~/.local/bin/$(STDIO_BINARY)
+daemon-unit:
+	@if [ ! -f "$(DAEMON_CONFIG)" ]; then \
+		echo "daemon config not found: $(DAEMON_CONFIG) (copy config.example.yaml to config.local.yaml or set DAEMON_CONFIG=<path>)" >&2; \
+		exit 1; \
+	fi
+	mkdir -p "$(dir $(SYSTEMD_UNIT_PATH))" "$(dir $(DAEMON_SOCK))"
 	printf '%s\n' \
 		'[Unit]' \
 		'Description=DeepAI Local MCP Unix Socket Daemon' \
@@ -124,27 +131,26 @@ install-daemon: build-stdio
 		'' \
 		'[Install]' \
 		'WantedBy=default.target' > "$(SYSTEMD_UNIT_PATH)"
-	systemctl --user daemon-reload
-	systemctl --user enable "$(SYSTEMD_UNIT)"
-	systemctl --user restart "$(SYSTEMD_UNIT)"
 
-restart-daemon:
-	@if [ -f "$(SYSTEMD_UNIT_PATH)" ]; then \
-		systemctl --user daemon-reload; \
-		systemctl --user restart "$(SYSTEMD_UNIT)"; \
-	else \
-		echo "systemd user unit not found: $(SYSTEMD_UNIT_PATH) (run 'make install-daemon' first)" >&2; \
+reload-daemon: daemon-unit
+	@if [ ! -x "$(HOME)/.local/bin/$(STDIO_BINARY)" ]; then \
+		echo "$(STDIO_BINARY) not installed in ~/.local/bin (run 'make install-daemon' first)" >&2; \
 		exit 1; \
 	fi
+	systemctl --user daemon-reload
+	systemctl --user restart "$(SYSTEMD_UNIT)"
+
+install-daemon: daemon-unit install-stdio-bin reload-daemon
+	systemctl --user enable "$(SYSTEMD_UNIT)"
+
+restart-daemon: reload-daemon
 
 uninstall-daemon:
 	-systemctl --user disable --now "$(SYSTEMD_UNIT)" >/dev/null 2>&1
 	rm -f "$(SYSTEMD_UNIT_PATH)"
 	-systemctl --user daemon-reload >/dev/null 2>&1
 else
-install-stdio: build-stdio
-	mkdir -p ~/.local/bin
-	install -m 755 ./bin/$(STDIO_BINARY) ~/.local/bin/$(STDIO_BINARY)
+install-stdio: install-stdio-bin
 
 install-daemon restart-daemon uninstall-daemon:
 	@echo "Daemon targets are only supported on macOS (launchd) and Linux (systemd --user); got $(HOST_OS)" >&2
