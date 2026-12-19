@@ -12,13 +12,20 @@ import (
 )
 
 type Config struct {
-	Server          ServerConfig `yaml:"server"`
-	OAuth           OAuthConfig  `yaml:"oauth"`
-	TrustLocal      bool         `yaml:"trust_local"`
-	Log             LogConfig    `yaml:"log"`
-	Bash            BashConfig   `yaml:"bash"`
-	ScrubSecretEnvs []string     `yaml:"scrub_secret_envs"`
-	DefaultDir      string       `yaml:"default_dir"`
+	Server          ServerConfig   `yaml:"server"`
+	OAuth           OAuthConfig    `yaml:"oauth"`
+	TrustLocal      bool           `yaml:"trust_local"`
+	Log             LogConfig      `yaml:"log"`
+	Bash            BashConfig     `yaml:"bash"`
+	Workflow        WorkflowConfig `yaml:"workflow"`
+	ScrubSecretEnvs []string       `yaml:"scrub_secret_envs"`
+	DefaultDir      string         `yaml:"default_dir"`
+}
+
+type WorkflowConfig struct {
+	DefaultProvider string   `yaml:"default_provider"`
+	ProviderOrder   []string `yaml:"provider_order"`
+	MaxDepth        int      `yaml:"max_depth"`
 }
 
 type BashConfig struct {
@@ -140,6 +147,10 @@ func (c *Config) normalizeAndValidate(requirePublicURL bool) error {
 		c.Bash.MaxTaskRuntime = 30 * time.Minute
 	}
 	c.Bash.TaskLogDir = ExpandHome(strings.TrimSpace(c.Bash.TaskLogDir))
+	c.Workflow.DefaultProvider = strings.TrimSpace(strings.ToLower(c.Workflow.DefaultProvider))
+	if c.Workflow.MaxDepth <= 0 {
+		c.Workflow.MaxDepth = 2
+	}
 	return nil
 }
 

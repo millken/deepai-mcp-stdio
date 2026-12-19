@@ -24,6 +24,7 @@ type LocalConfig struct {
 	Scrubber    *Scrubber
 	GuardBash   bool
 	Bash        BashTaskConfig
+	Workflow    config.WorkflowConfig
 }
 
 // LocalSession executes bridged tools directly against filesystem paths
@@ -38,6 +39,7 @@ type LocalSession struct {
 	maxOutBytes  int
 	guardBash    bool
 	tasks        *bashTaskManager
+	workflows    *workflowManager
 }
 
 func NewLocalSession(cfg LocalConfig) *LocalSession {
@@ -62,6 +64,7 @@ func NewLocalSession(cfg LocalConfig) *LocalSession {
 		maxOutBytes:  cfg.MaxOutBytes,
 		guardBash:    cfg.GuardBash,
 		tasks:        newBashTaskManager(cfg.Bash),
+		workflows:    newWorkflowManager(dir, cfg.Workflow),
 	}
 	s.readOnlyReg = s.buildRegistry(true)
 	s.fullReg = s.buildRegistry(false)
@@ -114,8 +117,14 @@ func (s *LocalSession) DefaultDir() string {
 }
 
 func (s *LocalSession) Close() {
-	if s != nil && s.tasks != nil {
+	if s == nil {
+		return
+	}
+	if s.tasks != nil {
 		s.tasks.Close()
+	}
+	if s.workflows != nil {
+		s.workflows.Close()
 	}
 }
 
@@ -135,7 +144,9 @@ func (s *LocalSession) CatalogTools() []models.Tool {
 	if s == nil {
 		return LocalCatalogTools()
 	}
-	return localCatalogToolsWith(s.tasks)
+	out := localCatalogToolsWith(s.tasks)
+	out = append(out, workflowTools(s)...)
+	return out
 }
 
 func localCatalogToolsWith(tasks *bashTaskManager) []models.Tool {
@@ -156,11 +167,11 @@ func (s *LocalSession) buildRegistry(readOnly bool) *tools.Registry {
 		_ = reg.Register(wrapToolForLocal(t, s))
 	}
 	if !readOnly {
-		for _, t := range []models.Tool{
+		for _, t := range append([]models.Tool{
 			builtin.WriteFileTool(),
 			builtin.EditFileTool(),
 			localBashTool(s.defaultDir, s.guardBash, s.tasks, s.noteGitRewrite),
-		} {
+		}, workflowTools(s)...) {
 			_ = reg.Register(wrapToolForLocal(t, s))
 		}
 	}
