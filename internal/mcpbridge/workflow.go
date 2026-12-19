@@ -905,7 +905,18 @@ func workflowRunTool(s *LocalSession) models.Tool {
 				} else {
 					entry.Status = string(res.Summary.Outcome)
 				}
+				snapshot := workflowRunEntry{
+					RunID:       entry.RunID,
+					Name:        entry.Name,
+					Status:      entry.Status,
+					LogPath:     entry.LogPath,
+					SummaryPath: entry.SummaryPath,
+					Error:       entry.Error,
+					StartedAt:   entry.StartedAt,
+					outcome:     entry.outcome,
+				}
 				s.workflows.mu.Unlock()
+				sendWorkflowNotify(s.workflows.cfg.Notify, wd, snapshot, writeLog)
 			}()
 
 			select {

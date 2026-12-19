@@ -23,9 +23,21 @@ type Config struct {
 }
 
 type WorkflowConfig struct {
-	DefaultProvider string   `yaml:"default_provider"`
-	ProviderOrder   []string `yaml:"provider_order"`
-	MaxDepth        int      `yaml:"max_depth"`
+	DefaultProvider string               `yaml:"default_provider"`
+	ProviderOrder   []string             `yaml:"provider_order"`
+	MaxDepth        int                  `yaml:"max_depth"`
+	Notify          WorkflowNotifyConfig `yaml:"notify"`
+}
+
+type WorkflowNotifyConfig struct {
+	Enabled       bool   `yaml:"enabled"`
+	To            string `yaml:"to"`
+	From          string `yaml:"from"`
+	SMTPHost      string `yaml:"smtp_host"`
+	SMTPPort      int    `yaml:"smtp_port"`
+	SMTPUser      string `yaml:"smtp_user"`
+	PasswordEnv   string `yaml:"password_env"`
+	OnlyOnFailure bool   `yaml:"only_on_failure"`
 }
 
 type BashConfig struct {
