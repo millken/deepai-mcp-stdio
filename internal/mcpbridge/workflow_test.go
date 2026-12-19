@@ -207,6 +207,31 @@ func TestCLIExecutor_ResumeUnsupportedProvider(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "does not support multi-turn session resume") {
 		t.Fatalf("expected resume unsupported error, got %v", err)
 	}
+
+	tmp := t.TempDir()
+	fakeCursor := filepath.Join(tmp, "cursor-agent")
+	if err := os.WriteFile(fakeCursor, []byte("#!/bin/sh\necho plain-output\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cursorEx := newCLIExecutor(config.WorkflowConfig{MaxDepth: 2}, nil, "wf-cursor-noresume", 0)
+	if _, err := cursorEx.Execute(context.Background(), &subagent.Task{
+		ID:          "c1",
+		Description: "cursor-reviewer",
+		Prompt:      "first turn",
+		Config:      subagent.SubagentConfig{AgentType: "cursor"},
+	}, nil); err != nil {
+		t.Fatalf("cursor turn 1 failed: %v", err)
+	}
+	_, err = cursorEx.Execute(context.Background(), &subagent.Task{
+		ID:          "c2",
+		Description: "cursor-reviewer",
+		Prompt:      "second turn",
+		Config:      subagent.SubagentConfig{AgentType: "cursor"},
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "does not support multi-turn session resume") {
+		t.Fatalf("expected cursor resume unsupported error on turn 2, got %v", err)
+	}
 }
 
 func TestWorkflowClean_RefusesActiveRunAndRemovesLogs(t *testing.T) {

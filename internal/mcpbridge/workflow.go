@@ -257,15 +257,17 @@ func (e *cliExecutor) Execute(ctx context.Context, task *subagent.Task, emit fun
 	prompt := buildCLIPrompt(task, drv.provider)
 	actorKey := strings.TrimSpace(task.Description)
 	var resumeID string
+	var seen bool
 	if actorKey != "" {
 		e.mu.Lock()
 		if s, ok := e.sessions[actorKey]; ok && s.provider == drv.provider {
+			seen = true
 			resumeID = s.sessionID
 		}
 		e.mu.Unlock()
 	}
 
-	if resumeID != "" && !drv.supportsResume {
+	if seen && !drv.supportsResume {
 		return subagent.ExecutionResult{}, fmt.Errorf("workflow provider %q does not support multi-turn session resume", drv.provider)
 	}
 	req := cliRequest{
@@ -306,7 +308,7 @@ func (e *cliExecutor) Execute(ctx context.Context, task *subagent.Task, emit fun
 	if parseErr != nil {
 		return subagent.ExecutionResult{RawOutput: stdout}, fmt.Errorf("%s output error: %w", drv.provider, parseErr)
 	}
-	if actorKey != "" && newSessionID != "" {
+	if actorKey != "" {
 		e.mu.Lock()
 		e.sessions[actorKey] = cliSession{provider: drv.provider, sessionID: newSessionID}
 		e.mu.Unlock()
