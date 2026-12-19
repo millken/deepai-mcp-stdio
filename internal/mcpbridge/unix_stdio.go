@@ -31,6 +31,8 @@ const (
 	unixClientHeader      = "X-DeepAI-Client"
 	unixBashTimeoutHeader = "X-DeepAI-Bash-Timeout"
 	unixBashMaxHeader     = "X-DeepAI-Bash-Max-Timeout"
+	unixWorkflowDepthHdr  = "X-DeepAI-Workflow-Depth"
+	unixWorkflowRunIDHdr  = "X-DeepAI-Workflow-Run-ID"
 	toolsListChangedMsg   = `{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}`
 )
 
@@ -131,6 +133,7 @@ func ServeUnix(ctx context.Context, sockPath string, cfg EndpointConfig) error {
 			if defTO > 0 || maxTO > 0 {
 				rctx = withBashTimeoutOverride(rctx, defTO, maxTO)
 			}
+			rctx = withWorkflowContext(rctx, r.Header.Get(unixWorkflowDepthHdr), r.Header.Get(unixWorkflowRunIDHdr))
 			if rctx != r.Context() {
 				r = r.WithContext(rctx)
 			}
@@ -372,6 +375,12 @@ func forwardStdioFrame(ctx context.Context, client *http.Client, frame []byte, c
 	}
 	if opts.BashMaxTimeout > 0 {
 		req.Header.Set(unixBashMaxHeader, opts.BashMaxTimeout.String())
+	}
+	if d := strings.TrimSpace(os.Getenv(envWorkflowDepth)); d != "" {
+		req.Header.Set(unixWorkflowDepthHdr, d)
+	}
+	if rid := strings.TrimSpace(os.Getenv(envWorkflowRunID)); rid != "" {
+		req.Header.Set(unixWorkflowRunIDHdr, rid)
 	}
 
 	resp, err := client.Do(req)

@@ -145,6 +145,7 @@ func runServe(args []string) error {
 		Scrubber:    mcpbridge.NewScrubber(cfg.ScrubSecretEnvs),
 		GuardBash:   true,
 		Bash:        bashCfg,
+		Workflow:    cfg.Workflow,
 	})
 	defer sess.Close()
 
