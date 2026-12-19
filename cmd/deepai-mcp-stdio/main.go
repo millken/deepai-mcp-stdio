@@ -155,6 +155,7 @@ func buildLocalConfig(cfgPath, dirFlag string, bashTimeout, bashMaxTimeout time.
 			MaxOutBytes: cfg.Server.MaxOutputBytes,
 			Scrubber:    mcpbridge.NewScrubber(cfg.ScrubSecretEnvs),
 			Bash:        bashCfg,
+			Workflow:    cfg.Workflow,
 		}, cfg.Server.ContextWindow, cfg.TrustLocal, cfg.Log.ToolCallsFile, nil
 	}
 

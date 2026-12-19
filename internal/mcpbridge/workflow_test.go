@@ -25,7 +25,7 @@ func TestCLIExecutor_ResolveProviderPriority(t *testing.T) {
 		DefaultProvider: "opencode",
 		ProviderOrder:   []string{"codex", "claude", "opencode"},
 		MaxDepth:        2,
-	}, look, "wf-1")
+	}, look, "wf-1", 0)
 
 	drv, err := ex.resolveProvider("claude", "cursor")
 	if err != nil || drv.provider != "claude" {
@@ -57,10 +57,10 @@ func TestCLIExecutor_PermissionMapping(t *testing.T) {
 }
 
 func TestCLIExecutor_RecursionLimitAndResumeAndEnv(t *testing.T) {
-	t.Setenv(envWorkflowDepth, "2")
+	t.Setenv(envWorkflowDepth, "0")
 	exLimit := newCLIExecutor(config.WorkflowConfig{MaxDepth: 2}, func(string) (string, error) {
 		return "/bin/sh", nil
-	}, "wf-limit")
+	}, "wf-limit", 2)
 	_, err := exLimit.Execute(context.Background(), &subagent.Task{
 		ID:     "t1",
 		Prompt: "hi",
@@ -70,7 +70,11 @@ func TestCLIExecutor_RecursionLimitAndResumeAndEnv(t *testing.T) {
 		t.Fatalf("expected recursion limit error, got %v", err)
 	}
 
-	t.Setenv(envWorkflowDepth, "0")
+	ctx := withWorkflowContext(context.Background(), "2", "wf-parent")
+	if got := workflowDepthFromContext(ctx); got != 2 {
+		t.Fatalf("workflowDepthFromContext = %d, want 2", got)
+	}
+
 	tmp := t.TempDir()
 	fakeBin := filepath.Join(tmp, "claude")
 	argsLog := filepath.Join(tmp, "args.log")
@@ -82,7 +86,7 @@ func TestCLIExecutor_RecursionLimitAndResumeAndEnv(t *testing.T) {
 	}
 	t.Setenv("PATH", tmp+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	ex := newCLIExecutor(config.WorkflowConfig{MaxDepth: 2}, nil, "wf-resume")
+	ex := newCLIExecutor(config.WorkflowConfig{MaxDepth: 2}, nil, "wf-resume", 0)
 	task := &subagent.Task{
 		ID:          "t1",
 		Description: "reviewer",
@@ -183,5 +187,58 @@ func TestWorkflowMCPTools_Lifecycle(t *testing.T) {
 	resClean, err := sess.Execute(context.Background(), "workflow_clean", map[string]any{"all": true}, false, 128000)
 	if err != nil || resClean.Content == "" {
 		t.Fatalf("workflow_clean = %s, err=%v", resClean.Content, err)
+	}
+}
+
+func TestCLIExecutor_ResumeUnsupportedProvider(t *testing.T) {
+	ex := newCLIExecutor(config.WorkflowConfig{MaxDepth: 2}, func(bin string) (string, error) {
+		if bin == "codex" {
+			return "/usr/local/bin/codex", nil
+		}
+		return "", os.ErrNotExist
+	}, "wf-noresume", 0)
+	ex.sessions["reviewer"] = cliSession{provider: "codex", sessionID: "sess-1"}
+	_, err := ex.Execute(context.Background(), &subagent.Task{
+		ID:          "t2",
+		Description: "reviewer",
+		Prompt:      "second turn",
+		Config:      subagent.SubagentConfig{AgentType: "codex"},
+	}, nil)
+	if err == nil || !strings.Contains(err.Error(), "does not support multi-turn session resume") {
+		t.Fatalf("expected resume unsupported error, got %v", err)
+	}
+}
+
+func TestWorkflowClean_RefusesActiveRunAndRemovesLogs(t *testing.T) {
+	tmp := t.TempDir()
+	runsDir := filepath.Join(tmp, "runs")
+	if err := os.MkdirAll(runsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wfLog := filepath.Join(runsDir, "wf_123.log")
+	otherLog := filepath.Join(runsDir, "keep.log")
+	if err := os.WriteFile(wfLog, []byte("log"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(otherLog, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sess := NewLocalSession(LocalConfig{DefaultDir: tmp})
+	defer sess.Close()
+	sess.workflows.mu.Lock()
+	sess.workflows.runs["wf_active"] = &workflowRunEntry{RunID: "wf_active", Status: "running"}
+	sess.workflows.mu.Unlock()
+
+	if _, err := sess.Execute(context.Background(), "workflow_clean", map[string]any{"all": true}, false, 128000); err == nil {
+		t.Fatal("expected error when cleaning all=true with active run")
+	}
+
+	removed := cleanDaemonWorkflowLogs(runsDir, true, 0)
+	if len(removed) != 1 || removed[0] != wfLog {
+		t.Fatalf("removed = %v, want [%s]", removed, wfLog)
+	}
+	if _, err := os.Stat(otherLog); err != nil {
+		t.Fatalf("expected non-wf log to remain: %v", err)
 	}
 }

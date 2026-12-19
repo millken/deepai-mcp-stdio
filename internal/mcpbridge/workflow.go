@@ -24,16 +24,44 @@ import (
 	"github.com/millken/deepai/pkg/workflow"
 )
 
+type workflowDepthKey struct{}
+type workflowRunIDKey struct{}
+
+func withWorkflowContext(ctx context.Context, rawDepth, rawRunID string) context.Context {
+	if raw := strings.TrimSpace(rawDepth); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			ctx = context.WithValue(ctx, workflowDepthKey{}, n)
+		}
+	}
+	if rid := strings.TrimSpace(rawRunID); rid != "" {
+		ctx = context.WithValue(ctx, workflowRunIDKey{}, rid)
+	}
+	return ctx
+}
+
+func workflowDepthFromContext(ctx context.Context) int {
+	if n, ok := ctx.Value(workflowDepthKey{}).(int); ok && n >= 0 {
+		return n
+	}
+	if raw := strings.TrimSpace(os.Getenv(envWorkflowDepth)); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return 0
+}
+
 const (
-	defaultWorkflowMaxDepth = 2
-	defaultWorkflowWait     = 15 * time.Second
-	maxWorkflowWait         = 120 * time.Second
-	workflowKillGrace       = 3 * time.Second
-	envWorkflowDepth        = "MCP_WORKFLOW_DEPTH"
-	envWorkflowRunID        = "MCP_WORKFLOW_RUN_ID"
-	workflowPermissionRead  = "readonly"
-	workflowPermissionEdit  = "edit"
-	workflowPermissionFull  = "full"
+	maxCompletedWorkflowRuns = 64
+	defaultWorkflowMaxDepth  = 2
+	defaultWorkflowWait      = 15 * time.Second
+	maxWorkflowWait          = 120 * time.Second
+	workflowKillGrace        = 3 * time.Second
+	envWorkflowDepth         = "MCP_WORKFLOW_DEPTH"
+	envWorkflowRunID         = "MCP_WORKFLOW_RUN_ID"
+	workflowPermissionRead   = "readonly"
+	workflowPermissionEdit   = "edit"
+	workflowPermissionFull   = "full"
 )
 
 var defaultProviderOrder = []string{"claude", "codex", "opencode", "agy", "cursor"}
@@ -46,10 +74,11 @@ var readOnlyToolSet = map[string]struct{}{
 }
 
 type cliDriver struct {
-	provider string
-	binary   string
-	build    func(req cliRequest) []string
-	parse    func(stdout string) (result, sessionID string, err error)
+	provider       string
+	binary         string
+	supportsResume bool
+	build          func(req cliRequest) []string
+	parse          func(stdout string) (result, sessionID string, err error)
 }
 
 type cliRequest struct {
@@ -79,18 +108,12 @@ type cliExecutor struct {
 	depth    int
 }
 
-func newCLIExecutor(cfg config.WorkflowConfig, lookPath func(string) (string, error), runID string) *cliExecutor {
+func newCLIExecutor(cfg config.WorkflowConfig, lookPath func(string) (string, error), runID string, baseDepth int) *cliExecutor {
 	if lookPath == nil {
 		lookPath = exec.LookPath
 	}
 	if cfg.MaxDepth <= 0 {
 		cfg.MaxDepth = defaultWorkflowMaxDepth
-	}
-	baseDepth := 0
-	if raw := strings.TrimSpace(os.Getenv(envWorkflowDepth)); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
-			baseDepth = n
-		}
 	}
 	e := &cliExecutor{
 		cfg:      cfg,
@@ -242,6 +265,9 @@ func (e *cliExecutor) Execute(ctx context.Context, task *subagent.Task, emit fun
 		e.mu.Unlock()
 	}
 
+	if resumeID != "" && !drv.supportsResume {
+		return subagent.ExecutionResult{}, fmt.Errorf("workflow provider %q does not support multi-turn session resume", drv.provider)
+	}
 	req := cliRequest{
 		prompt:       prompt,
 		workDir:      task.Config.WorkDir,
@@ -362,8 +388,9 @@ func runCLICommand(ctx context.Context, binary string, args []string, workDir st
 func builtinCLIDrivers() map[string]cliDriver {
 	return map[string]cliDriver{
 		"claude": {
-			provider: "claude",
-			binary:   "claude",
+			provider:       "claude",
+			binary:         "claude",
+			supportsResume: true,
 			build: func(req cliRequest) []string {
 				args := []string{"-p", req.prompt, "--output-format", "json"}
 				switch req.permission {
@@ -388,8 +415,9 @@ func builtinCLIDrivers() map[string]cliDriver {
 			parse: parseClaudeJSON,
 		},
 		"agy": {
-			provider: "agy",
-			binary:   "agy",
+			provider:       "agy",
+			binary:         "agy",
+			supportsResume: true,
 			build: func(req cliRequest) []string {
 				args := []string{"-p", req.prompt, "--output-format", "json"}
 				if req.sessionID != "" {
@@ -789,11 +817,25 @@ func workflowRunTool(s *LocalSession) models.Tool {
 				cancel:    cancel,
 			}
 			s.workflows.mu.Lock()
+			for len(s.workflows.order) >= maxCompletedWorkflowRuns {
+				pruned := false
+				for i, id := range s.workflows.order {
+					if r, ok := s.workflows.runs[id]; ok && r.Status != "running" {
+						delete(s.workflows.runs, id)
+						s.workflows.order = slices.Delete(s.workflows.order, i, i+1)
+						pruned = true
+						break
+					}
+				}
+				if !pruned {
+					break
+				}
+			}
 			s.workflows.runs[runID] = entry
 			s.workflows.order = append(s.workflows.order, runID)
 			s.workflows.mu.Unlock()
 
-			execAdapter := newCLIExecutor(s.workflows.cfg, nil, runID)
+			execAdapter := newCLIExecutor(s.workflows.cfg, nil, runID, workflowDepthFromContext(ctx))
 			var logMu sync.Mutex
 			writeLog := func(line string) {
 				logMu.Lock()
@@ -912,12 +954,60 @@ func workflowCleanTool(s *LocalSession) models.Tool {
 				}
 				olderThan = d
 			}
+			if all {
+				s.workflows.mu.Lock()
+				hasRunning := false
+				for _, r := range s.workflows.runs {
+					if r.Status == "running" {
+						hasRunning = true
+						break
+					}
+				}
+				s.workflows.mu.Unlock()
+				if hasRunning {
+					return workflowToolResult(call, nil, errors.New("cannot run workflow_clean with all=true while a workflow run is active"))
+				}
+			}
 			res, err := workflow.Clean(ctx, wd, workflow.CleanOptions{
 				All:       all,
 				OlderThan: olderThan,
 				Force:     force,
 			})
-			return workflowToolResult(call, res, err)
+			if err != nil {
+				return workflowToolResult(call, nil, err)
+			}
+			removedLogs := cleanDaemonWorkflowLogs(workflow.DefaultRunsDir(wd), all, olderThan)
+			return workflowToolResult(call, map[string]any{
+				"removed_runs":      res.RemovedRuns,
+				"removed_worktrees": res.RemovedWorktrees,
+				"skipped_worktrees": res.SkippedWorktrees,
+				"removed_logs":      removedLogs,
+			}, nil)
 		},
 	}
+}
+
+func cleanDaemonWorkflowLogs(runsDir string, all bool, olderThan time.Duration) []string {
+	entries, err := os.ReadDir(runsDir)
+	if err != nil {
+		return nil
+	}
+	cutoff := time.Now().Add(-olderThan)
+	var removed []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasPrefix(e.Name(), "wf_") || !strings.HasSuffix(e.Name(), ".log") {
+			continue
+		}
+		full := filepath.Join(runsDir, e.Name())
+		if !all {
+			info, err := e.Info()
+			if err != nil || !info.ModTime().Before(cutoff) {
+				continue
+			}
+		}
+		if os.Remove(full) == nil {
+			removed = append(removed, full)
+		}
+	}
+	return removed
 }
