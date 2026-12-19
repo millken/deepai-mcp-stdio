@@ -285,3 +285,28 @@ func TestParseNDJSON_OpencodePartText(t *testing.T) {
 		t.Fatalf("text = %q, want JSON payload", text)
 	}
 }
+
+func TestCLIExecutor_DeepAIDriver(t *testing.T) {
+	drv, ok := builtinCLIDrivers()["deepai"]
+	if !ok {
+		t.Fatal("missing deepai driver")
+	}
+	if !drv.supportsResume {
+		t.Fatal("deepai driver should support resume")
+	}
+	args := drv.build(cliRequest{
+		prompt:     "review",
+		permission: workflowPermissionRead,
+		sessionID:  "sess-9",
+		model:      "gpt-5",
+	})
+	joined := strings.Join(args, " ")
+	for _, want := range []string{"exec -q review --output-format json", "--read-only", "-r sess-9", "-m gpt-5"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("args %q missing %q", joined, want)
+		}
+	}
+	if got := normalizeProvider("deep-ai"); got != "deepai" {
+		t.Fatalf("normalizeProvider(deep-ai) = %q, want deepai", got)
+	}
+}
