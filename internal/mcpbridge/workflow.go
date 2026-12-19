@@ -64,7 +64,7 @@ const (
 	workflowPermissionFull   = "full"
 )
 
-var defaultProviderOrder = []string{"claude", "codex", "opencode", "agy", "cursor"}
+var defaultProviderOrder = []string{"deepai", "claude", "codex", "opencode", "agy", "cursor"}
 
 var readOnlyToolSet = map[string]struct{}{
 	"read_file": {},
@@ -160,6 +160,8 @@ func normalizeProvider(raw string) string {
 	switch {
 	case s == "", s == "auto":
 		return ""
+	case s == "deepai", s == "deep-ai", strings.Contains(s, "deepai"):
+		return "deepai"
 	case s == "claude", s == "claude-code", s == "claude_code", strings.Contains(s, "claude"):
 		return "claude"
 	case s == "codex", strings.Contains(s, "codex"):
@@ -202,7 +204,7 @@ func (e *cliExecutor) resolveProvider(agentType, clientName string) (cliDriver, 
 	if len(e.available) > 0 {
 		return e.drivers[e.available[0]], nil
 	}
-	return cliDriver{}, errors.New("no supported headless CLI provider found in PATH (checked claude, codex, opencode, agy, cursor-agent)")
+	return cliDriver{}, errors.New("no supported headless CLI provider found in PATH (checked deepai, claude, codex, opencode, agy, cursor-agent)")
 }
 
 func resolvePermission(cfg subagent.SubagentConfig) string {
@@ -389,6 +391,25 @@ func runCLICommand(ctx context.Context, binary string, args []string, workDir st
 
 func builtinCLIDrivers() map[string]cliDriver {
 	return map[string]cliDriver{
+		"deepai": {
+			provider:       "deepai",
+			binary:         "deepai",
+			supportsResume: true,
+			build: func(req cliRequest) []string {
+				args := []string{"exec", "-q", req.prompt, "--output-format", "json"}
+				if req.permission == workflowPermissionRead {
+					args = append(args, "--read-only")
+				}
+				if req.sessionID != "" {
+					args = append(args, "-r", req.sessionID)
+				}
+				if req.model != "" {
+					args = append(args, "-m", req.model)
+				}
+				return args
+			},
+			parse: parseClaudeJSON,
+		},
 		"claude": {
 			provider:       "claude",
 			binary:         "claude",
