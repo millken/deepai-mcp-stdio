@@ -4,7 +4,7 @@ go 1.26.1
 
 require (
 	github.com/mark3labs/mcp-go v1.8.0
-	github.com/millken/deepai v0.3.4-0.20261219021126-1235fc89c928
+	github.com/millken/deepai v0.3.4-0.20261219022727-5176e1810ff1
 	golang.org/x/crypto v0.60.0
 	gopkg.in/yaml.v3 v3.0.1
 	modernc.org/sqlite v1.64.0
