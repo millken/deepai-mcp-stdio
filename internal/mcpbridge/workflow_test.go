@@ -267,3 +267,21 @@ func TestWorkflowClean_RefusesActiveRunAndRemovesLogs(t *testing.T) {
 		t.Fatalf("expected non-wf log to remain: %v", err)
 	}
 }
+
+func TestParseNDJSON_OpencodePartText(t *testing.T) {
+	raw := strings.Join([]string{
+		`{"type":"step_start","sessionID":"ses_abc123","part":{"type":"step-start"}}`,
+		`{"type":"tool_use","sessionID":"ses_abc123","part":{"type":"tool","tool":"glob"}}`,
+		`{"type":"text","sessionID":"ses_abc123","part":{"type":"text","text":"{\"module\":\"nexus-nsd\",\"findings\":[]}"}}`,
+	}, "\n")
+	text, sid, err := parseNDJSON(raw)
+	if err != nil {
+		t.Fatalf("parseNDJSON failed: %v", err)
+	}
+	if sid != "ses_abc123" {
+		t.Fatalf("sid = %q, want ses_abc123", sid)
+	}
+	if text != `{"module":"nexus-nsd","findings":[]}` {
+		t.Fatalf("text = %q, want JSON payload", text)
+	}
+}

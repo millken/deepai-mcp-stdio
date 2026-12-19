@@ -542,6 +542,8 @@ func parseNDJSON(stdout string) (string, string, error) {
 		}
 		if sid, ok := obj["session_id"].(string); ok && sid != "" {
 			sessionID = sid
+		} else if sid, ok := obj["sessionID"].(string); ok && sid != "" {
+			sessionID = sid
 		} else if sid, ok := obj["thread_id"].(string); ok && sid != "" {
 			sessionID = sid
 		}
@@ -552,6 +554,11 @@ func parseNDJSON(stdout string) (string, string, error) {
 		}
 		if item, ok := obj["item"].(map[string]any); ok {
 			if s, ok := item["text"].(string); ok && strings.TrimSpace(s) != "" {
+				lastText = s
+			}
+		}
+		if part, ok := obj["part"].(map[string]any); ok {
+			if s, ok := part["text"].(string); ok && strings.TrimSpace(s) != "" {
 				lastText = s
 			}
 		}
