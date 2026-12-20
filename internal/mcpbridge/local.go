@@ -57,13 +57,15 @@ func NewLocalSession(cfg LocalConfig) *LocalSession {
 	if cfg.MaxOutBytes <= 0 {
 		cfg.MaxOutBytes = 50 * 1024
 	}
+	tasksMgr := newBashTaskManager(cfg.Bash)
+	tasksMgr.notify = cfg.Workflow.Notify
 	s := &LocalSession{
 		defaultDir:   dir,
 		readTrackers: make(map[string]*tools.ReadTracker),
 		scrubber:     cfg.Scrubber,
 		maxOutBytes:  cfg.MaxOutBytes,
 		guardBash:    cfg.GuardBash,
-		tasks:        newBashTaskManager(cfg.Bash),
+		tasks:        tasksMgr,
 		workflows:    newWorkflowManager(dir, cfg.Workflow),
 	}
 	s.readOnlyReg = s.buildRegistry(true)

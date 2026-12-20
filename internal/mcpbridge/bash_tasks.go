@@ -125,7 +125,8 @@ const (
 )
 
 type bashTaskManager struct {
-	cfg BashTaskConfig
+	cfg    BashTaskConfig
+	notify config.WorkflowNotifyConfig
 
 	mu     sync.Mutex
 	tasks  map[string]*bashTask
@@ -287,6 +288,10 @@ func (m *bashTaskManager) waitProcess(runCtx context.Context, task *bashTask) {
 		task.status = taskStatusFailed
 	}
 	promoted := task.promoted
+	var notifySnap bashTaskSnapshot
+	if promoted && m.notify.Enabled {
+		notifySnap = task.snapshotLocked()
+	}
 	if task.logFile != nil {
 		_ = task.logFile.Close()
 		task.logFile = nil
@@ -297,6 +302,10 @@ func (m *bashTaskManager) waitProcess(runCtx context.Context, task *bashTask) {
 		task.onFinish(exitCode)
 	}
 	close(task.done)
+
+	if promoted && m.notify.Enabled {
+		go sendBashTaskNotify(m.notify, notifySnap)
+	}
 
 	if promoted {
 		m.pruneCompleted()

@@ -21,6 +21,8 @@ const (
 	defaultSMTPPort    = 587
 	defaultPasswordEnv = "DEEPAI_SMTP_PASSWORD"
 	smtpDialTimeout    = 10 * time.Second
+	eventThreadSubject = "[deepai-events]"
+	eventThreadRootID  = "<deepai-events-root@deepai.local>"
 )
 
 var githubPRURLRe = regexp.MustCompile(`https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+`)
@@ -48,23 +50,34 @@ func extractPRURLs(text string) []string {
 	return out
 }
 
+func writeEventHeaders(b *strings.Builder, from, to, msgIDTag string) {
+	from = sanitizeHeaderValue(from)
+	to = sanitizeHeaderValue(to)
+	tag := sanitizeHeaderValue(msgIDTag)
+	if tag == "" {
+		tag = "event"
+	}
+	fmt.Fprintf(b, "From: %s\r\n", from)
+	fmt.Fprintf(b, "To: %s\r\n", to)
+	fmt.Fprintf(b, "Subject: %s\r\n", eventThreadSubject)
+	fmt.Fprintf(b, "Message-ID: <%s-%d@deepai.local>\r\n", tag, time.Now().UnixNano())
+	fmt.Fprintf(b, "In-Reply-To: %s\r\n", eventThreadRootID)
+	fmt.Fprintf(b, "References: %s\r\n", eventThreadRootID)
+	b.WriteString("MIME-Version: 1.0\r\n")
+	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
+	b.WriteString("\r\n")
+}
+
 func buildWorkflowNotifyMessage(from, to, workDir string, entry workflowRunEntry, prURLs []string) []byte {
 	status := entry.Status
 	if status == "" {
 		status = "unknown"
 	}
-	subject := sanitizeHeaderValue(fmt.Sprintf("[deepai-workflow] %s %s (%s)", status, entry.Name, entry.RunID))
-	from = sanitizeHeaderValue(from)
-	to = sanitizeHeaderValue(to)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "From: %s\r\n", from)
-	fmt.Fprintf(&b, "To: %s\r\n", to)
-	fmt.Fprintf(&b, "Subject: %s\r\n", subject)
-	b.WriteString("MIME-Version: 1.0\r\n")
-	b.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
-	b.WriteString("\r\n")
+	writeEventHeaders(&b, from, to, sanitizeHeaderValue(entry.RunID))
 
+	fmt.Fprintf(&b, "[workflow] %s %s (%s)\n", status, sanitizeHeaderValue(entry.Name), sanitizeHeaderValue(entry.RunID))
 	fmt.Fprintf(&b, "Workflow: %s\n", entry.Name)
 	fmt.Fprintf(&b, "Run ID: %s\n", entry.RunID)
 	fmt.Fprintf(&b, "Status: %s\n", status)
@@ -96,11 +109,51 @@ func buildWorkflowNotifyMessage(from, to, workDir string, entry workflowRunEntry
 	return []byte(b.String())
 }
 
-func sendWorkflowNotify(cfg config.WorkflowNotifyConfig, workDir string, entry workflowRunEntry, logf func(string)) {
+func buildBashTaskNotifyMessage(from, to string, snap bashTaskSnapshot, logTail string) []byte {
+	var b strings.Builder
+	writeEventHeaders(&b, from, to, sanitizeHeaderValue(snap.ID))
+
+	fmt.Fprintf(&b, "[task] %s %s (exit=%d)\n", snap.Status, snap.ID, snap.ExitCode)
+	fmt.Fprintf(&b, "Task ID: %s\n", snap.ID)
+	fmt.Fprintf(&b, "Status: %s\n", snap.Status)
+	fmt.Fprintf(&b, "Exit Code: %d\n", snap.ExitCode)
+	if snap.Dir != "" {
+		fmt.Fprintf(&b, "Work Dir: %s\n", snap.Dir)
+	}
+	fmt.Fprintf(&b, "Duration: %s\n", snap.elapsed().Round(time.Second))
+	if snap.Command != "" {
+		fmt.Fprintf(&b, "Command: %s\n", compactCommand(snap.Command, 300))
+	}
+	if snap.LogPath != "" {
+		fmt.Fprintf(&b, "Log: %s\n", snap.LogPath)
+	}
+	if strings.TrimSpace(logTail) != "" {
+		fmt.Fprintf(&b, "\nLog Tail:\n%s\n", logTail)
+	}
+	return []byte(b.String())
+}
+
+func readLogTail(logPath string, maxBytes int) string {
+	if logPath == "" || maxBytes <= 0 {
+		return ""
+	}
+	info, err := os.Stat(logPath)
+	if err != nil || info.Size() == 0 {
+		return ""
+	}
+	off := max(info.Size()-int64(maxBytes), 0)
+	chunk, _, err := readLogSlice(logPath, off, maxBytes)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(chunk)
+}
+
+func sendEventNotify(cfg config.WorkflowNotifyConfig, isOK bool, build func(from, to string) []byte, logf func(string)) {
 	if !cfg.Enabled || strings.TrimSpace(cfg.To) == "" {
 		return
 	}
-	if cfg.OnlyOnFailure && entry.Status == "ok" {
+	if cfg.OnlyOnFailure && isOK {
 		return
 	}
 	pwEnv := strings.TrimSpace(cfg.PasswordEnv)
@@ -133,14 +186,7 @@ func sendWorkflowNotify(cfg config.WorkflowNotifyConfig, workDir string, entry w
 		from = user
 	}
 
-	var prURLs []string
-	if entry.LogPath != "" {
-		if raw, err := os.ReadFile(entry.LogPath); err == nil {
-			prURLs = extractPRURLs(string(raw))
-		}
-	}
-
-	msg := buildWorkflowNotifyMessage(from, to, workDir, entry, prURLs)
+	msg := build(from, to)
 	if err := sendSMTPStartTLS(host, port, user, pass, from, to, strings.TrimSpace(cfg.ProxyURL), msg); err != nil {
 		if logf != nil {
 			logf(fmt.Sprintf("[notify] send failed: %v", err))
@@ -150,6 +196,24 @@ func sendWorkflowNotify(cfg config.WorkflowNotifyConfig, workDir string, entry w
 	if logf != nil {
 		logf(fmt.Sprintf("[notify] sent to %s", to))
 	}
+}
+
+func sendWorkflowNotify(cfg config.WorkflowNotifyConfig, workDir string, entry workflowRunEntry, logf func(string)) {
+	sendEventNotify(cfg, entry.Status == "ok", func(from, to string) []byte {
+		var prURLs []string
+		if entry.LogPath != "" {
+			if raw, err := os.ReadFile(entry.LogPath); err == nil {
+				prURLs = extractPRURLs(string(raw))
+			}
+		}
+		return buildWorkflowNotifyMessage(from, to, workDir, entry, prURLs)
+	}, logf)
+}
+
+func sendBashTaskNotify(cfg config.WorkflowNotifyConfig, snap bashTaskSnapshot) {
+	sendEventNotify(cfg, snap.Status == taskStatusCompleted, func(from, to string) []byte {
+		return buildBashTaskNotifyMessage(from, to, snap, readLogTail(snap.LogPath, 2000))
+	}, nil)
 }
 
 func dialViaSOCKS5(proxyAddr, targetHost string, targetPort int, timeout time.Duration) (net.Conn, error) {
