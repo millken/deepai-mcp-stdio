@@ -137,14 +137,16 @@ func readLogTail(logPath string, maxBytes int) string {
 	if logPath == "" || maxBytes <= 0 {
 		return ""
 	}
-	raw, err := os.ReadFile(logPath)
-	if err != nil || len(raw) == 0 {
+	info, err := os.Stat(logPath)
+	if err != nil || info.Size() == 0 {
 		return ""
 	}
-	if len(raw) > maxBytes {
-		raw = raw[len(raw)-maxBytes:]
+	off := max(info.Size()-int64(maxBytes), 0)
+	chunk, _, err := readLogSlice(logPath, off, maxBytes)
+	if err != nil {
+		return ""
 	}
-	return strings.TrimSpace(string(raw))
+	return strings.TrimSpace(chunk)
 }
 
 func sendEventNotify(cfg config.WorkflowNotifyConfig, isOK bool, build func(from, to string) []byte, logf func(string)) {
@@ -197,21 +199,20 @@ func sendEventNotify(cfg config.WorkflowNotifyConfig, isOK bool, build func(from
 }
 
 func sendWorkflowNotify(cfg config.WorkflowNotifyConfig, workDir string, entry workflowRunEntry, logf func(string)) {
-	var prURLs []string
-	if entry.LogPath != "" {
-		if raw, err := os.ReadFile(entry.LogPath); err == nil {
-			prURLs = extractPRURLs(string(raw))
-		}
-	}
 	sendEventNotify(cfg, entry.Status == "ok", func(from, to string) []byte {
+		var prURLs []string
+		if entry.LogPath != "" {
+			if raw, err := os.ReadFile(entry.LogPath); err == nil {
+				prURLs = extractPRURLs(string(raw))
+			}
+		}
 		return buildWorkflowNotifyMessage(from, to, workDir, entry, prURLs)
 	}, logf)
 }
 
 func sendBashTaskNotify(cfg config.WorkflowNotifyConfig, snap bashTaskSnapshot) {
-	tail := readLogTail(snap.LogPath, 2000)
 	sendEventNotify(cfg, snap.Status == taskStatusCompleted, func(from, to string) []byte {
-		return buildBashTaskNotifyMessage(from, to, snap, tail)
+		return buildBashTaskNotifyMessage(from, to, snap, readLogTail(snap.LogPath, 2000))
 	}, nil)
 }
 

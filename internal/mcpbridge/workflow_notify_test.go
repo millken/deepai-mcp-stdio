@@ -1,6 +1,8 @@
 package mcpbridge
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -87,5 +89,17 @@ func TestSendWorkflowNotify_Skips(t *testing.T) {
 	sendWorkflowNotify(config.WorkflowNotifyConfig{Enabled: true, To: "u@gmail.com", PasswordEnv: "TEST_EMPTY_SMTP_PW"}, "/repo", workflowRunEntry{Status: "failed"}, logf)
 	if len(logs) != 1 || !strings.Contains(logs[0], "env TEST_EMPTY_SMTP_PW is empty") {
 		t.Fatalf("expected empty env skip log, got %v", logs)
+	}
+}
+
+func TestReadLogTail_Bounded(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "big.log")
+	content := strings.Repeat("a", 2096) + strings.Repeat("b", 2000)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	got := readLogTail(p, 2000)
+	if len(got) != 2000 || strings.Contains(got, "a") {
+		t.Fatalf("expected last 2000 bytes of 'b', got len=%d hasA=%v", len(got), strings.Contains(got, "a"))
 	}
 }
