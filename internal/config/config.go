@@ -37,6 +37,7 @@ type WorkflowNotifyConfig struct {
 	SMTPPort      int    `yaml:"smtp_port"`
 	SMTPUser      string `yaml:"smtp_user"`
 	PasswordEnv   string `yaml:"password_env"`
+	ProxyURL      string `yaml:"proxy_url"`
 	OnlyOnFailure bool   `yaml:"only_on_failure"`
 }
 

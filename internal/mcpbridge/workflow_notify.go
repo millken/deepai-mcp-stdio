@@ -2,9 +2,12 @@ package mcpbridge
 
 import (
 	"crypto/tls"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"net/smtp"
+	"net/url"
 	"os"
 	"regexp"
 	"strings"
@@ -138,7 +141,7 @@ func sendWorkflowNotify(cfg config.WorkflowNotifyConfig, workDir string, entry w
 	}
 
 	msg := buildWorkflowNotifyMessage(from, to, workDir, entry, prURLs)
-	if err := sendSMTPStartTLS(host, port, user, pass, from, to, msg); err != nil {
+	if err := sendSMTPStartTLS(host, port, user, pass, from, to, strings.TrimSpace(cfg.ProxyURL), msg); err != nil {
 		if logf != nil {
 			logf(fmt.Sprintf("[notify] send failed: %v", err))
 		}
@@ -149,11 +152,92 @@ func sendWorkflowNotify(cfg config.WorkflowNotifyConfig, workDir string, entry w
 	}
 }
 
-func sendSMTPStartTLS(host string, port int, user, pass, from, to string, msg []byte) error {
-	addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
-	conn, err := net.DialTimeout("tcp", addr, smtpDialTimeout)
+func dialViaSOCKS5(proxyAddr, targetHost string, targetPort int, timeout time.Duration) (net.Conn, error) {
+	conn, err := net.DialTimeout("tcp", proxyAddr, timeout)
 	if err != nil {
-		return fmt.Errorf("dial %s: %w", addr, err)
+		return nil, fmt.Errorf("dial socks5 %s: %w", proxyAddr, err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("socks5 greeting write: %w", err)
+	}
+	var greet [2]byte
+	if _, err := io.ReadFull(conn, greet[:]); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("socks5 greeting read: %w", err)
+	}
+	if greet[0] != 0x05 || greet[1] != 0x00 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("socks5 auth rejected: %x", greet)
+	}
+	if len(targetHost) > 255 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("socks5 target host too long: %d", len(targetHost))
+	}
+	req := make([]byte, 0, 7+len(targetHost))
+	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(targetHost)))
+	req = append(req, targetHost...)
+	req = binary.BigEndian.AppendUint16(req, uint16(targetPort))
+	if _, err := conn.Write(req); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("socks5 connect write: %w", err)
+	}
+	var hdr [4]byte
+	if _, err := io.ReadFull(conn, hdr[:]); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("socks5 connect read: %w", err)
+	}
+	if hdr[1] != 0x00 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("socks5 connect failed with code %d", hdr[1])
+	}
+	var drain int
+	switch hdr[3] {
+	case 0x01:
+		drain = 4 + 2
+	case 0x03:
+		var ln [1]byte
+		if _, err := io.ReadFull(conn, ln[:]); err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("socks5 reply addr len: %w", err)
+		}
+		drain = int(ln[0]) + 2
+	case 0x04:
+		drain = 16 + 2
+	default:
+		_ = conn.Close()
+		return nil, fmt.Errorf("socks5 unexpected atyp %d", hdr[3])
+	}
+	buf := make([]byte, drain)
+	if _, err := io.ReadFull(conn, buf); err != nil {
+		_ = conn.Close()
+		return nil, fmt.Errorf("socks5 reply drain: %w", err)
+	}
+	return conn, nil
+}
+
+func sendSMTPStartTLS(host string, port int, user, pass, from, to, proxyURL string, msg []byte) error {
+	var conn net.Conn
+	var err error
+	if proxyURL != "" {
+		u, parseErr := url.Parse(proxyURL)
+		if parseErr != nil {
+			return fmt.Errorf("parse proxy_url: %w", parseErr)
+		}
+		if u.Scheme != "socks5" && u.Scheme != "socks5h" {
+			return fmt.Errorf("unsupported proxy_url scheme %q (want socks5 or socks5h)", u.Scheme)
+		}
+		conn, err = dialViaSOCKS5(u.Host, host, port, smtpDialTimeout)
+		if err != nil {
+			return err
+		}
+	} else {
+		addr := net.JoinHostPort(host, fmt.Sprintf("%d", port))
+		conn, err = net.DialTimeout("tcp", addr, smtpDialTimeout)
+		if err != nil {
+			return fmt.Errorf("dial %s: %w", addr, err)
+		}
 	}
 	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 
