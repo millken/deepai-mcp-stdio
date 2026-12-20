@@ -28,14 +28,44 @@ func TestBuildWorkflowNotifyMessage(t *testing.T) {
 		SummaryPath: "/tmp/summary.json",
 	}
 	msg := string(buildWorkflowNotifyMessage("a@gmail.com", "b@gmail.com", "/repo", entry, []string{"https://github.com/dnsoa/zig-render/pull/73"}))
-	if !strings.Contains(msg, "Subject: [deepai-workflow] ok zi-831  injected (wf_123)\r\n") {
-		t.Fatalf("subject header not sanitized or missing:\n%s", msg)
+	if !strings.Contains(msg, "Subject: [deepai-events]\r\n") {
+		t.Fatalf("expected fixed thread subject:\n%s", msg)
+	}
+	if !strings.Contains(msg, "In-Reply-To: <deepai-events-root@deepai.local>\r\n") {
+		t.Fatalf("missing In-Reply-To thread header:\n%s", msg)
+	}
+	if !strings.Contains(msg, "[workflow] ok zi-831  injected (wf_123)\n") {
+		t.Fatalf("missing sanitized workflow summary line:\n%s", msg)
 	}
 	if !strings.Contains(msg, "https://github.com/dnsoa/zig-render/pull/73") {
 		t.Fatalf("missing PR URL in body:\n%s", msg)
 	}
 	if !strings.Contains(msg, "Log: /tmp/wf_123.log") {
 		t.Fatalf("missing log path in body:\n%s", msg)
+	}
+}
+
+func TestBuildBashTaskNotifyMessage(t *testing.T) {
+	snap := bashTaskSnapshot{
+		ID:       "t_42",
+		Command:  "zig fmt --check src && zig build test",
+		Dir:      "/Users/millken/repo",
+		Status:   taskStatusCompleted,
+		ExitCode: 0,
+		LogPath:  "/tmp/t_42.log",
+	}
+	msg := string(buildBashTaskNotifyMessage("a@gmail.com", "b@gmail.com", snap, "all 32 tests passed"))
+	if !strings.Contains(msg, "Subject: [deepai-events]\r\n") {
+		t.Fatalf("expected fixed thread subject:\n%s", msg)
+	}
+	if !strings.Contains(msg, "References: <deepai-events-root@deepai.local>\r\n") {
+		t.Fatalf("missing References thread header:\n%s", msg)
+	}
+	if !strings.Contains(msg, "[task] completed t_42 (exit=0)\n") {
+		t.Fatalf("missing task summary line:\n%s", msg)
+	}
+	if !strings.Contains(msg, "all 32 tests passed") {
+		t.Fatalf("missing log tail in body:\n%s", msg)
 	}
 }
 
