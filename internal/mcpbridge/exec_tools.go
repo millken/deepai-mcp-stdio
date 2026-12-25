@@ -250,6 +250,84 @@ func truncateTail(s string, maxBytes int) string {
 	return marker + s[tailStart:]
 }
 
+// lineWindow selects the first head and/or last tail lines of a command output
+// stream. A zero bound means "no limit on that side".
+type lineWindow struct {
+	head int
+	tail int
+}
+
+func lineWindowFromArgs(args map[string]any) (lineWindow, bool) {
+	head := positiveIntArg(args, "head_lines")
+	tail := positiveIntArg(args, "tail_lines")
+	if head == 0 && tail == 0 {
+		return lineWindow{}, false
+	}
+	return lineWindow{head: head, tail: tail}, true
+}
+
+func positiveIntArg(args map[string]any, key string) int {
+	switch v := args[key].(type) {
+	case float64:
+		if v > 0 {
+			return int(v)
+		}
+	case int:
+		if v > 0 {
+			return v
+		}
+	case int64:
+		if v > 0 {
+			return int(v)
+		}
+	}
+	return 0
+}
+
+// windowLines trims s to at most w.head leading and w.tail trailing lines.
+// When lines are dropped, an inline marker reports how many were omitted so
+// the caller can tell truncated output from short output.
+func windowLines(s string, w lineWindow) (string, bool) {
+	if s == "" || (w.head == 0 && w.tail == 0) {
+		return s, false
+	}
+	lines := strings.Split(strings.TrimSuffix(s, "\n"), "\n")
+	total := len(lines)
+	switch {
+	case w.head > 0 && w.tail > 0:
+		if total <= w.head+w.tail {
+			return s, false
+		}
+		return strings.Join(lines[:w.head], "\n") +
+			fmt.Sprintf("\n... (%d lines omitted) ...\n", total-w.head-w.tail) +
+			strings.Join(lines[total-w.tail:], "\n"), true
+	case w.head > 0:
+		if total <= w.head {
+			return s, false
+		}
+		return strings.Join(lines[:w.head], "\n") +
+			fmt.Sprintf("\n... (%d more lines omitted; pass tail_lines or read log_path) ...", total-w.head), true
+	default:
+		if total <= w.tail {
+			return s, false
+		}
+		return fmt.Sprintf("... (%d earlier lines omitted; pass head_lines for the start or read log_path) ...\n", total-w.tail) +
+			strings.Join(lines[total-w.tail:], "\n"), true
+	}
+}
+
+// windowOutputLines applies head_lines/tail_lines from the tool arguments to
+// stdout and stderr independently. It reports whether either stream lost lines.
+func windowOutputLines(stdout, stderr string, args map[string]any) (string, string, bool) {
+	w, ok := lineWindowFromArgs(args)
+	if !ok {
+		return stdout, stderr, false
+	}
+	so, outTrimmed := windowLines(stdout, w)
+	se, errTrimmed := windowLines(stderr, w)
+	return so, se, outTrimmed || errTrimmed
+}
+
 func failedToolResult(call models.ToolCall, msg string) models.ToolResult {
 	return models.ToolResult{
 		CallID:   call.ID,

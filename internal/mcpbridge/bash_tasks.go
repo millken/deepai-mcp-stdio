@@ -718,6 +718,11 @@ func formatTaskResult(call models.ToolCall, snap bashTaskSnapshot, hasOffset boo
 		if err != nil {
 			payload["log_error"] = err.Error()
 		} else {
+			var linesTrimmed bool
+			chunk, _, linesTrimmed = windowOutputLines(chunk, "", call.Arguments)
+			if linesTrimmed {
+				payload["lines_truncated"] = true
+			}
 			payload["stdout"] = chunk
 			payload["next_offset"] = nextOff
 			nextOffset = nextOff
@@ -726,6 +731,11 @@ func formatTaskResult(call models.ToolCall, snap bashTaskSnapshot, hasOffset boo
 	} else {
 		stdout := snap.Stdout
 		stderr := snap.Stderr
+		var linesTrimmed bool
+		stdout, stderr, linesTrimmed = windowOutputLines(stdout, stderr, call.Arguments)
+		if linesTrimmed {
+			payload["lines_truncated"] = true
+		}
 		if snap.LogPath != "" {
 			if info, err := os.Stat(snap.LogPath); err == nil {
 				nextOffset = info.Size()

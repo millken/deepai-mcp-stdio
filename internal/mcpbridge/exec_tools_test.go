@@ -133,6 +133,89 @@ func TestGuardedBashAndOutputBounds(t *testing.T) {
 	}
 }
 
+func TestBashLineWindowArgs(t *testing.T) {
+	dir := t.TempDir()
+	sess := NewLocalSession(LocalConfig{DefaultDir: dir})
+
+	cmd := `for i in 1 2 3 4 5; do echo "out$i"; done; echo "err1" >&2; echo "err2" >&2`
+	runBash := func(extra map[string]any) map[string]any {
+		t.Helper()
+		args := map[string]any{"command": cmd}
+		for k, v := range extra {
+			args[k] = v
+		}
+		res, err := sess.Execute(context.Background(), "bash", args, false, 64000)
+		if err != nil || res.Status == models.CallStatusFailed {
+			t.Fatalf("bash failed: err=%v res=%+v", err, res)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(res.Content), &payload); err != nil {
+			t.Fatalf("bash output is not JSON: %v\n%s", err, res.Content)
+		}
+		return payload
+	}
+
+	// tail_lines keeps the last N lines of each stream and flags truncation.
+	tail := runBash(map[string]any{"tail_lines": float64(2)})
+	stdout, _ := tail["stdout"].(string)
+	if !strings.Contains(stdout, "out4\nout5") || strings.Contains(stdout, "out3") || !strings.Contains(stdout, "3 earlier lines omitted") {
+		t.Fatalf("tail_lines stdout = %q", stdout)
+	}
+	if tail["lines_truncated"] != true {
+		t.Fatalf("tail_lines should set lines_truncated: %+v", tail)
+	}
+	if stderr, _ := tail["stderr"].(string); stderr != "err1\nerr2\n" {
+		t.Fatalf("stderr within tail_lines limit should be unchanged, got %q", stderr)
+	}
+
+	// head_lines keeps the first N lines.
+	head := runBash(map[string]any{"head_lines": float64(2)})
+	stdout, _ = head["stdout"].(string)
+	if !strings.Contains(stdout, "out1\nout2") || strings.Contains(stdout, "out3") || !strings.Contains(stdout, "3 more lines omitted") {
+		t.Fatalf("head_lines stdout = %q", stdout)
+	}
+
+	// head_lines + tail_lines keep both ends with a middle-omitted marker.
+	both := runBash(map[string]any{"head_lines": float64(2), "tail_lines": float64(1)})
+	stdout, _ = both["stdout"].(string)
+	if !strings.Contains(stdout, "out1\nout2") || !strings.Contains(stdout, "out5") || strings.Contains(stdout, "out3") || !strings.Contains(stdout, "2 lines omitted") {
+		t.Fatalf("head+tail stdout = %q", stdout)
+	}
+
+	// A window larger than the output leaves it untouched.
+	none := runBash(map[string]any{"tail_lines": float64(50)})
+	stdout, _ = none["stdout"].(string)
+	if stdout != "out1\nout2\nout3\nout4\nout5\n" {
+		t.Fatalf("tail_lines above output size changed stdout: %q", stdout)
+	}
+	if _, has := none["lines_truncated"]; has {
+		t.Fatalf("lines_truncated should be absent when nothing was dropped: %+v", none)
+	}
+}
+
+func TestWindowLines(t *testing.T) {
+	cases := []struct {
+		name   string
+		in     string
+		w      lineWindow
+		want   string
+		wantOK bool
+	}{
+		{"empty", "", lineWindow{tail: 2}, "", false},
+		{"within limit", "a\nb\n", lineWindow{tail: 2}, "a\nb\n", false},
+		{"tail", "a\nb\nc\nd\n", lineWindow{tail: 2}, "... (2 earlier lines omitted; pass head_lines for the start or read log_path) ...\nc\nd", true},
+		{"head", "a\nb\nc\nd\n", lineWindow{head: 2}, "a\nb\n... (2 more lines omitted; pass tail_lines or read log_path) ...", true},
+		{"both", "a\nb\nc\nd\ne\n", lineWindow{head: 1, tail: 1}, "a\n... (3 lines omitted) ...\ne", true},
+		{"both overlap", "a\nb\n", lineWindow{head: 1, tail: 1}, "a\nb\n", false},
+	}
+	for _, tc := range cases {
+		got, ok := windowLines(tc.in, tc.w)
+		if got != tc.want || ok != tc.wantOK {
+			t.Errorf("%s: windowLines(%q) = %q, %v; want %q, %v", tc.name, tc.in, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
 func TestBoundedBufferCapsMemoryPreservingHeadAndTail(t *testing.T) {
 	var b boundedBuffer
 	headMarker := "HEAD_START_MARKER\n"
