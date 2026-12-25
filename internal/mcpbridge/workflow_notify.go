@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/smtp"
 	"net/url"
@@ -213,7 +214,9 @@ func sendWorkflowNotify(cfg config.WorkflowNotifyConfig, workDir string, entry w
 func sendBashTaskNotify(cfg config.WorkflowNotifyConfig, snap bashTaskSnapshot) {
 	sendEventNotify(cfg, snap.Status == taskStatusCompleted, func(from, to string) []byte {
 		return buildBashTaskNotifyMessage(from, to, snap, readLogTail(snap.LogPath, 2000))
-	}, nil)
+	}, func(msg string) {
+		slog.Info("bash task notify", "task_id", snap.ID, "status", snap.Status, "detail", msg)
+	})
 }
 
 func dialViaSOCKS5(proxyAddr, targetHost string, targetPort int, timeout time.Duration) (net.Conn, error) {
@@ -305,6 +308,15 @@ func sendSMTPStartTLS(host string, port int, user, pass, from, to, proxyURL stri
 	}
 	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 
+	if port == 465 {
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: host})
+		if err := tlsConn.Handshake(); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("tls handshake: %w", err)
+		}
+		conn = tlsConn
+	}
+
 	client, err := smtp.NewClient(conn, host)
 	if err != nil {
 		_ = conn.Close()
@@ -312,8 +324,10 @@ func sendSMTPStartTLS(host string, port int, user, pass, from, to, proxyURL stri
 	}
 	defer client.Close()
 
-	if err := client.StartTLS(&tls.Config{ServerName: host}); err != nil {
-		return fmt.Errorf("starttls: %w", err)
+	if port != 465 {
+		if err := client.StartTLS(&tls.Config{ServerName: host}); err != nil {
+			return fmt.Errorf("starttls: %w", err)
+		}
 	}
 	if err := client.Auth(smtp.PlainAuth("", user, pass, host)); err != nil {
 		return fmt.Errorf("auth: %w", err)
