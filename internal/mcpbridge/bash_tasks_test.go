@@ -16,6 +16,24 @@ import (
 	"github.com/millken/deepai/pkg/models"
 )
 
+func TestFormatTaskResultLineWindow(t *testing.T) {
+	snap := bashTaskSnapshot{
+		ID:       "t1",
+		Status:   taskStatusCompleted,
+		Stdout:   "l1\nl2\nl3\nl4\n",
+		ExitCode: 0,
+	}
+	call := models.ToolCall{ID: "c1", Name: "bash", Arguments: map[string]any{"tail_lines": float64(2)}}
+	res := formatTaskResult(call, snap, false, 0, time.Second)
+	if res.Data["lines_truncated"] != true {
+		t.Fatalf("expected lines_truncated, got %+v", res.Data)
+	}
+	stdout, _ := res.Data["stdout"].(string)
+	if !strings.HasSuffix(stdout, "l3\nl4") || strings.Contains(stdout, "l2") {
+		t.Fatalf("windowed task stdout = %q", stdout)
+	}
+}
+
 func TestBashAutoPromoteWaitOffsetKillAndList(t *testing.T) {
 	dir := t.TempDir()
 	logDir := filepath.Join(dir, "task-logs")

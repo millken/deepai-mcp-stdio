@@ -19,7 +19,7 @@
 | `read_file` / `glob` / `grep` / `code_map` | ✅ | ✅ | ✅ | 代码浏览、搜索与结构映射 |
 | `run_code` | ✅（仅只读工具） | ✅ | ✅ | 单轮内执行 ES2023 脚本批量编排工具调用 |
 | `write_file` / `edit_file` | ❌ | ✅ | ✅ | 文件写入与原子多块/容错编辑 |
-| `bash` | ❌ | ✅（支持 `cwd`，无命令黑名单） | ✅（支持 `cwd`，受控护栏） | 执行 Shell 命令（默认等待 30s / 上限 300s，超时自动转后台并支持 `task_id` + `status|wait|kill|list` 与进度推送） |
+| `bash` | ❌ | ✅（支持 `cwd`，无命令黑名单） | ✅（支持 `cwd`，受控护栏） | 执行 Shell 命令（默认等待 30s / 上限 300s，超时自动转后台并支持 `task_id` + `status|wait|kill|list` 与进度推送；可用 `head_lines` / `tail_lines` 只保留 stdout/stderr 的前/后 N 行以节省上下文） |
 
 ## 编译与安装
 
